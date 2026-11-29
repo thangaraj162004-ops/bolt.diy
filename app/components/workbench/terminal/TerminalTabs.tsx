@@ -4,6 +4,7 @@ import { Panel, type PanelImperativeHandle } from 'react-resizable-panels';
 import { Terminal, type TerminalRef } from './Terminal';
 import { TerminalManager } from './TerminalManager';
 import { IconButton } from '~/components/ui/IconButton';
+import { readSavedSize, useTouchWideOnce } from '~/components/workbench/TouchDivider';
 import { PRODUCT_NAME } from '~/lib/brand';
 import { isPhoneWidth } from '~/lib/stores/layout';
 import { themeStore } from '~/lib/stores/theme';
@@ -16,6 +17,17 @@ const logger = createScopedLogger('Terminal');
 const MAX_TERMINALS = 3;
 export const DEFAULT_TERMINAL_SIZE = 25;
 
+/** Wide touch screens: the open terminal's height (percent) the user dragged it to. */
+export const TERMINAL_SIZE_KEY = 'terminal-size';
+export const TERMINAL_MAX_TOUCH_SIZE = 75;
+
+/** The height the terminal opens at: the remembered one on a wide touch screen, else the default. */
+export function openTerminalSize(touchWide: boolean): number {
+  return (
+    (touchWide ? readSavedSize(TERMINAL_SIZE_KEY, 5, TERMINAL_MAX_TOUCH_SIZE) : undefined) ?? DEFAULT_TERMINAL_SIZE
+  );
+}
+
 /** Height of the collapsed terminal bar: 44 px on a phone (a full touch target), 34 px elsewhere. */
 function minimizedTerminalHeight() {
   return isPhoneWidth() ? 44 : 34;
@@ -27,6 +39,7 @@ export const TerminalTabs = memo(() => {
 
   const terminalRefs = useRef<Map<number, TerminalRef>>(new Map());
   const terminalPanelRef = useRef<PanelImperativeHandle>(null);
+  const touchWide = useTouchWideOnce();
 
   const [activeTerminal, setActiveTerminal] = useState(0);
   const [terminalCount, setTerminalCount] = useState(0);
@@ -96,7 +109,7 @@ export const TerminalTabs = memo(() => {
     if (!showTerminal && terminalSize > minimizedTerminalHeight()) {
       terminal.resize(`${minimizedTerminalHeight()}px`);
     } else if (showTerminal && terminalSize <= minimizedTerminalHeight()) {
-      terminal.resize(`${DEFAULT_TERMINAL_SIZE}%`);
+      terminal.resize(`${openTerminalSize(touchWide)}%`);
     }
   }, [showTerminal]);
 
@@ -115,8 +128,16 @@ export const TerminalTabs = memo(() => {
   return (
     <Panel
       panelRef={terminalPanelRef}
-      defaultSize={showTerminal ? DEFAULT_TERMINAL_SIZE : `${minimizedTerminalHeight()}px`}
+      id="terminal"
+      defaultSize={
+        showTerminal
+          ? touchWide
+            ? `${openTerminalSize(true)}%`
+            : DEFAULT_TERMINAL_SIZE
+          : `${minimizedTerminalHeight()}px`
+      }
       minSize={`${minimizedTerminalHeight()}px`}
+      maxSize={touchWide ? `${TERMINAL_MAX_TOUCH_SIZE}%` : undefined}
       onResize={(size) => {
         /*
          * A phone layout change (for example the workbench toolbar hiding for the
@@ -138,7 +159,7 @@ export const TerminalTabs = memo(() => {
             className="flex items-center gap-2 px-3 py-1 touch:min-h-11 rounded-md bg-transparent text-sm text-ca-elements-textPrimary hover:bg-ca-elements-terminals-buttonBackground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ca-elements-focus"
             title="Expand terminal"
             onClick={() => {
-              terminalPanelRef.current?.resize(`${DEFAULT_TERMINAL_SIZE}%`);
+              terminalPanelRef.current?.resize(`${openTerminalSize(touchWide)}%`);
               workbenchStore.toggleTerminal(true);
             }}
           >

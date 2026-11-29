@@ -51,6 +51,7 @@ const DOM_TESTS = [
   'app/lib/projects/projects.spec.ts',
   'app/lib/hooks/useBackToClose.spec.ts',
   'app/components/workbench/PhoneCodeView.spec.tsx',
+  'app/components/workbench/TouchDivider.spec.tsx',
   'app/components/auth/AccountPopupMenu.spec.tsx',
   'app/components/@settings/tabs/plugins/PluginTab.spec.tsx',
   'app/components/ui/Dialog.phone.spec.tsx',

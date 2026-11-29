@@ -19,6 +19,9 @@ export const MOUSE_LAYOUT_QUERY = '(min-width: 768px)';
 /** The desktop layout used with a finger (a tablet, or a phone on "Desktop site"). */
 export const TOUCH_WIDE_QUERY = '(min-width: 768px) and (pointer: coarse)';
 
+/** A drag that starts this close to the screen edge is left to the system (Android's Back gesture). */
+export const SCREEN_EDGE_GUARD_PX = 24;
+
 /** A phone-sized screen or a finger: no edge gestures, Back closes overlays first. */
 export const TOUCH_INPUT_QUERY = '(max-width: 767.9px), (pointer: coarse)';
 

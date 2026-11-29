@@ -6,11 +6,26 @@ import { motion, type HTMLMotionProps, type Variants } from 'framer-motion';
 import { computed } from 'nanostores';
 import { memo, useCallback, useEffect, useState, useMemo, useRef, lazy, Suspense } from 'react';
 import type { JSX } from 'react';
-import { Group, Panel, Separator } from 'react-resizable-panels';
+import { Group, Panel, useGroupRef, type Layout, type LayoutChangedMeta } from 'react-resizable-panels';
 import { toast } from 'react-toastify';
 import { EditorPanel } from './EditorPanel';
 import type { ElementInfo } from './Inspector';
-import { DEFAULT_TERMINAL_SIZE, TerminalTabs } from './terminal/TerminalTabs';
+import {
+  ChatWorkbenchDivider,
+  TOUCH_RESIZE_TARGET,
+  TouchSeparator,
+  forgetLayout,
+  saveSize,
+  useDividerEdgeGuard,
+  useTouchWideOnce,
+} from './TouchDivider';
+import {
+  DEFAULT_TERMINAL_SIZE,
+  TERMINAL_MAX_TOUCH_SIZE,
+  TERMINAL_SIZE_KEY,
+  TerminalTabs,
+  openTerminalSize,
+} from './terminal/TerminalTabs';
 
 import { ExportChatButton } from '~/components/chat/chatExportAndImport/ExportChatButton';
 import {
@@ -321,6 +336,29 @@ export const Workbench = memo(
     const canHideChat = showWorkbench || !showChat;
 
     const isSmallViewport = useViewport(1024);
+
+    // wide touch screens: finger-draggable dividers (sizes remembered, double-tap resets, never from the screen edge)
+    const touchWide = useTouchWideOnce();
+    const terminalGroupRef = useGroupRef();
+    useDividerEdgeGuard(touchWide);
+
+    const saveTerminalSize = useCallback((layout: Layout, meta: LayoutChangedMeta) => {
+      const size = (meta.requestedLayout ?? layout).terminal;
+
+      // only an open terminal that the user dragged (not the collapsed bar)
+      if (meta.isUserInteraction && typeof size === 'number' && size > 5) {
+        saveSize(TERMINAL_SIZE_KEY, Math.min(size, TERMINAL_MAX_TOUCH_SIZE));
+      }
+    }, []);
+
+    const resetTerminalSize = useCallback(() => {
+      forgetLayout(TERMINAL_SIZE_KEY);
+
+      if (workbenchStore.showTerminal.get()) {
+        terminalGroupRef.current?.setLayout({ views: 100 - DEFAULT_TERMINAL_SIZE, terminal: DEFAULT_TERMINAL_SIZE });
+      }
+    }, []);
+
     const isPhone = useIsPhone();
 
     // phone: the terminal starts collapsed (the "Terminal" button opens it)
@@ -436,6 +474,8 @@ export const Workbench = memo(
           variants={workbenchVariants}
           className="z-workbench"
         >
+          {/* wide touch screens, chat and workbench side by side: a finger-draggable divider between them */}
+          {touchWide && showWorkbench && showChat && !isSmallViewport && <ChatWorkbenchDivider />}
           <div
             className={classNames(
               'fixed top-[calc(var(--header-height)+1.2rem)] bottom-6 w-[var(--workbench-inner-width)] z-0 transition-[left,width] duration-200 ca-ease-cubic-bezier',
@@ -534,8 +574,25 @@ export const Workbench = memo(
                     }}
                   />
                 </div>
-                <Group orientation="vertical" className="flex-1 min-h-0">
-                  <Panel defaultSize={showTerminal ? 100 - DEFAULT_TERMINAL_SIZE : '100%'} minSize={20}>
+                <Group
+                  orientation="vertical"
+                  className="flex-1 min-h-0"
+                  groupRef={terminalGroupRef}
+                  {...(touchWide
+                    ? { onLayoutChanged: saveTerminalSize, resizeTargetMinimumSize: TOUCH_RESIZE_TARGET }
+                    : {})}
+                >
+                  <Panel
+                    id="views"
+                    defaultSize={
+                      showTerminal
+                        ? touchWide
+                          ? `${100 - openTerminalSize(true)}%`
+                          : 100 - DEFAULT_TERMINAL_SIZE
+                        : '100%'
+                    }
+                    minSize={touchWide ? '20%' : 20}
+                  >
                     <div className="relative h-full overflow-hidden">
                       <View initial={{ x: '0%' }} animate={{ x: selectedView === 'code' ? '0%' : '-100%' }}>
                         <EditorPanel
@@ -583,7 +640,7 @@ export const Workbench = memo(
                       ) : null}
                     </div>
                   </Panel>
-                  <Separator />
+                  <TouchSeparator touchWide={touchWide} onReset={resetTerminalSize} />
                   <TerminalTabs />
                 </Group>
               </div>

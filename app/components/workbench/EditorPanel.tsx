@@ -1,11 +1,19 @@
 import { useStore } from '@nanostores/react';
 import * as Tabs from '@radix-ui/react-tabs';
 import { memo, useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Group, Panel, Separator } from 'react-resizable-panels';
+import { Group, Panel, useGroupRef } from 'react-resizable-panels';
 import { FileBreadcrumb } from './FileBreadcrumb';
 import { FileTree } from './FileTree';
 import { LockManager } from './LockManager'; // <-- Import LockManager
 import { Search } from './Search'; // <-- Ensure Search is imported
+import {
+  TOUCH_RESIZE_TARGET,
+  TouchSeparator,
+  resetSavedLayout,
+  readSavedLayout,
+  saveWhileDragging,
+  useTouchWideOnce,
+} from './TouchDivider';
 import {
   CodeMirrorEditor,
   type EditorDocument,
@@ -20,6 +28,7 @@ import { useBackToClose } from '~/lib/hooks/useBackToClose';
 import { useIsPhone } from '~/lib/hooks/useIsPhone';
 import type { FileMap } from '~/lib/stores/files';
 import { themeStore } from '~/lib/stores/theme';
+import { SCREEN_EDGE_GUARD_PX } from '~/lib/touchLayout';
 import type { FileHistory } from '~/types/actions';
 import { classNames } from '~/utils/classNames'; // <-- Import classNames if not already present
 import { WORK_DIR } from '~/utils/constants';
@@ -42,11 +51,15 @@ interface EditorPanelProps {
 
 const editorSettings: EditorSettings = { tabSize: 2 };
 
+/** The file list | editor divider: its saved layout and default file list width (percent). */
+const FILES_GROUP_ID = 'files-editor';
+const FILES_DEFAULT_SIZE = 20;
+
 // phone: long lines wrap, so the code never scrolls sideways
 const phoneEditorSettings: EditorSettings = { tabSize: 2, lineWrapping: true };
 
 /** A drag that starts this close to the screen edge is left to the system (Android's Back gesture). */
-export const EDGE_GUARD_PX = 24;
+export const EDGE_GUARD_PX = SCREEN_EDGE_GUARD_PX;
 
 interface PhoneCodeViewProps {
   fileName?: string;
@@ -174,6 +187,17 @@ export const EditorPanel = memo(
 
     const theme = useStore(themeStore);
     const isPhone = useIsPhone();
+
+    // wide touch screens: a finger-draggable divider whose size is remembered (double-tap resets it)
+    const touchWide = useTouchWideOnce();
+    const filesGroupRef = useGroupRef();
+    const saveFilesLayout = useMemo(() => saveWhileDragging(FILES_GROUP_ID), []);
+
+    const resetFilesWidth = useCallback(() => {
+      resetSavedLayout(FILES_GROUP_ID);
+      filesGroupRef.current?.setLayout({ files: FILES_DEFAULT_SIZE, editor: 100 - FILES_DEFAULT_SIZE });
+    }, []);
+
     const [filesOpen, setFilesOpen] = useState(false);
 
     // phone: choosing a file also closes the file list
@@ -301,13 +325,37 @@ export const EditorPanel = memo(
     }
 
     return (
-      <Group orientation="horizontal">
-        <Panel defaultSize={20} minSize={15} collapsible className="border-r border-ca-elements-borderColor">
+      <Group
+        orientation="horizontal"
+        groupRef={filesGroupRef}
+        {...(touchWide
+          ? {
+              defaultLayout: readSavedLayout(FILES_GROUP_ID, ['files', 'editor']),
+              onLayoutChange: saveFilesLayout,
+              resizeTargetMinimumSize: TOUCH_RESIZE_TARGET,
+            }
+          : {})}
+      >
+        <Panel
+          id="files"
+          defaultSize={touchWide ? `${FILES_DEFAULT_SIZE}%` : FILES_DEFAULT_SIZE}
+
+          // wide touch: limits in percent of the workbench ("60%"); a plain number would be pixels
+          minSize={touchWide ? '12%' : 15}
+          maxSize={touchWide ? '60%' : undefined}
+          collapsible
+          className="border-r border-ca-elements-borderColor"
+        >
           <div className="h-full">{fileList}</div>
         </Panel>
 
-        <Separator />
-        <Panel className="flex flex-col" defaultSize={80} minSize={20}>
+        <TouchSeparator touchWide={touchWide} onReset={resetFilesWidth} />
+        <Panel
+          id="editor"
+          className="flex flex-col"
+          defaultSize={touchWide ? `${100 - FILES_DEFAULT_SIZE}%` : 100 - FILES_DEFAULT_SIZE}
+          minSize={touchWide ? '30%' : 20}
+        >
           <PanelHeader className="overflow-x-auto">
             {activeFileSegments?.length && (
               <div className="flex items-center flex-1 text-sm">

@@ -28,3 +28,96 @@
     background-color: #8882;
   }
 }
+
+/*
+ * Wide touch screens (a phone on "Desktop site"): a grip mark on each
+ * finger-draggable divider, brighter while it is dragged. The hit area is
+ * 28 px (react-resizable-panels' resizeTargetMinimumSize); the line stays thin.
+ * See app/components/workbench/TouchDivider.tsx.
+ */
+.ca-touch-divider {
+  position: relative;
+  z-index: 5;
+  overflow: visible;
+  touch-action: none;
+  background: transparent;
+}
+
+/*
+ * The divider element itself is the 28 px finger area (with negative margins,
+ * so the panels keep their sizes): a touch that lands next to the thin line
+ * must not start a page scroll, which would cancel the drag.
+ */
+.ca-touch-divider[aria-orientation='vertical'] {
+  flex: 0 0 28px;
+  width: 28px;
+  margin: 0 -14px;
+}
+
+.ca-touch-divider[aria-orientation='horizontal'] {
+  flex: 0 0 28px;
+  height: 28px;
+  margin: -14px 0;
+}
+
+/* the visible line stays thin */
+.ca-touch-divider[aria-orientation]::before {
+  content: '';
+  position: absolute;
+  background-color: var(--ca-elements-borderColor);
+  pointer-events: none;
+}
+
+.ca-touch-divider[aria-orientation='vertical']::before {
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+}
+
+.ca-touch-divider[aria-orientation='horizontal']::before {
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+}
+
+.ca-touch-divider-grip {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 1;
+  border-radius: 9999px;
+  background-color: var(--ca-elements-textTertiary);
+  opacity: 0.55;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  transition:
+    background-color 0.15s,
+    opacity 0.15s,
+    transform 0.15s;
+}
+
+/* a vertical line (side by side panels): a tall grip; a horizontal line: a wide grip */
+.ca-touch-divider[aria-orientation='vertical'] .ca-touch-divider-grip,
+.ca-touch-divider[data-touch-divider='vertical'] .ca-touch-divider-grip {
+  width: 4px;
+  height: 36px;
+}
+
+.ca-touch-divider[aria-orientation='horizontal'] .ca-touch-divider-grip {
+  width: 36px;
+  height: 4px;
+}
+
+.ca-touch-divider[data-separator='active'] .ca-touch-divider-grip,
+.ca-touch-divider[data-dragging='true'] .ca-touch-divider-grip {
+  background-color: var(--ca-elements-item-contentAccent);
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1.15);
+}
+
+/* while a divider is dragged, panels follow the finger without delay */
+html[data-touch-resizing] * {
+  transition: none !important;
+}
