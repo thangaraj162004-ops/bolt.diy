@@ -288,6 +288,23 @@ describe('a short safe error code (Task 10E-fix)', () => {
       code: 'Error: server_error (500) · step: read_plan',
     });
 
+    // a database failure also shows the database code
+    const denied = fakeFetch(() => ({
+      status: 500,
+      json: { error: 'server_error', code: 'server_error', step: 'list_sites', db: '42501', message: 'x' },
+    }));
+    expect(friendlyPublishError(await listMySites(denied.fetchFn).catch((error) => error)).code).toBe(
+      'Error: server_error (500) · step: list_sites · db: 42501',
+    );
+
+    const cloudflare = fakeFetch(() => ({
+      status: 502,
+      json: { error: true, code: 'deploy_failed', step: 'cloudflare_deploy', cf: '403:10000', message: 'x' },
+    }));
+    expect(friendlyPublishError(await listMySites(cloudflare.fetchFn).catch((error) => error)).code).toBe(
+      'Error: deploy_failed (502) · step: cloudflare_deploy · cf: 403:10000',
+    );
+
     // the live bug: an HTML router error page instead of the route's JSON
     const html = (async () =>
       new Response('<html>Unexpected Server Error secret-looking-text</html>', {

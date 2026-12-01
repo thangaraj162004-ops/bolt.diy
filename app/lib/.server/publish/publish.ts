@@ -411,35 +411,78 @@ interface StepTracker {
 }
 
 /** A Supabase (PostgREST) error as an Error with its code and message, for the log line. */
-function databaseError(error: unknown): Error {
+/** A database error: Supabase's short code (for example "42501") and message, cut and cleaned. */
+class DatabaseError extends Error {
+  constructor(
+    readonly dbCode: string | undefined,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'DatabaseError';
+  }
+}
+
+const DB_CODE = /^[A-Z0-9]{2,10}$/;
+
+/** A Supabase (PostgREST) error as a DatabaseError with its safe code and message. */
+function databaseError(error: unknown): DatabaseError {
   const record = (error && typeof error === 'object' ? error : {}) as { code?: unknown; message?: unknown };
-  const code = typeof record.code === 'string' ? `${record.code}: ` : '';
+  const code = typeof record.code === 'string' && DB_CODE.test(record.code) ? record.code : undefined;
 
-  const failure = new Error(
-    `${code}${typeof record.message === 'string' ? record.message : 'database request failed'}`,
-  );
-  failure.name = 'DatabaseError';
-
-  return failure;
+  return new DatabaseError(code, typeof record.message === 'string' ? record.message : 'database request failed');
 }
 
 /**
- * An unexpected failure: ONE JSON log line (event, action, step, error name, and
- * a message cut to 200 characters with keys, tokens and links removed; never
- * headers or the request body), and a 500 JSON answer with the step name.
+ * An unexpected failure: ONE JSON log line (event, action, step, error name,
+ * db code, and a message cut to 120 characters with keys, tokens and links
+ * removed; never headers or the request body), and a 500 JSON answer with the
+ * same step, db code and short message.
  */
 export function stepFailure(action: 'publish' | 'unpublish' | 'list', step: FailStep, error: unknown): Response {
   const name = error instanceof Error ? error.name : typeof error;
   const raw = error instanceof Error ? error.message : String(error);
+  const message = sanitizeProviderMessage(raw, 120);
+  const db = error instanceof DatabaseError ? error.dbCode : undefined;
 
-  console.error(
-    JSON.stringify({ event: 'publish_failed', action, step, name, message: sanitizeProviderMessage(raw, 200) }),
-  );
+  console.error(JSON.stringify({ event: 'publish_failed', action, step, name, ...(db ? { db } : {}), message }));
 
   return Response.json(
-    { error: 'server_error', code: 'server_error', step, message: ERRORS.server_error.message, statusCode: 500 },
+    {
+      error: 'server_error',
+      code: 'server_error',
+      step,
+      ...(db ? { db } : {}),
+      ...(error instanceof DatabaseError ? { detail: message } : {}),
+      message: ERRORS.server_error.message,
+      statusCode: 500,
+    },
     { status: 500 },
   );
+}
+
+/**
+ * A failed Cloudflare call: the same ONE JSON log line, and the plain
+ * deploy_failed / remove_failed answer with the Cloudflare step and its HTTP
+ * status and error codes (for example step "cloudflare_deploy", cf "403:10000").
+ */
+function cloudflareFailure(
+  action: 'publish' | 'unpublish',
+  code: 'deploy_failed' | 'remove_failed',
+  error: unknown,
+): Response {
+  const step = error instanceof CloudflareError ? `cloudflare_${error.step}` : 'cloudflare';
+
+  const cf =
+    error instanceof CloudflareError
+      ? `${error.status}${error.codes.length ? `:${error.codes.slice(0, 3).join(',')}` : ''}`
+      : undefined;
+
+  const name = error instanceof Error ? error.name : typeof error;
+  const message = sanitizeProviderMessage(error instanceof Error ? error.message : String(error), 120);
+
+  console.error(JSON.stringify({ event: 'publish_failed', action, step, name, ...(cf ? { cf } : {}), message }));
+
+  return publishError(code, { step, ...(cf ? { cf } : {}) });
 }
 
 /** Runs a handler; anything it throws becomes stepFailure with the step it had reached. */
@@ -573,8 +616,7 @@ async function publishSteps(request: Request, deps: PublishDeps, at: StepTracker
         // the old version stays live if this fails, so nothing is deleted
         await deploySite(config.sites, workerName(body.slug), body.files, fetchFn);
       } catch (deployError) {
-        logFailure('update', deployError);
-        return publishError('deploy_failed');
+        return cloudflareFailure('publish', 'deploy_failed', deployError);
       }
 
       at.step = 'save_site';
@@ -666,10 +708,9 @@ async function publishSteps(request: Request, deps: PublishDeps, at: StepTracker
         scriptMayExist = true;
       });
     } catch (deployError) {
-      logFailure('publish', deployError);
       await cleanUp();
 
-      return publishError('deploy_failed');
+      return cloudflareFailure('publish', 'deploy_failed', deployError);
     }
 
     at.step = 'save_site';
@@ -758,8 +799,7 @@ async function unpublishSteps(request: Request, deps: PublishDeps, at: StepTrack
     try {
       await deleteSiteWorker(config.sites, workerName(slug), deps.fetch ?? fetch);
     } catch (deleteError) {
-      logFailure('unpublish', deleteError);
-      return publishError('remove_failed');
+      return cloudflareFailure('unpublish', 'remove_failed', deleteError);
     }
 
     at.step = 'remove_site';

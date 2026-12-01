@@ -214,7 +214,9 @@ export async function deploySite(
   };
 
   const script = new FormData();
-  script.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+
+  // a plain form field, as in Cloudflare's own curl example (-F "metadata={...}")
+  script.append('metadata', JSON.stringify(metadata));
   script.append(MODULE_NAME, new File([SITE_MODULE], MODULE_NAME, { type: 'application/javascript+module' }));
 
   try {

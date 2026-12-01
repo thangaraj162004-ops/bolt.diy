@@ -132,14 +132,18 @@ export interface FriendlyError {
   code?: string;
 }
 
-/** "Error: server_error (500) · step: read_plan": the code, the HTTP status and the step only. */
+/** "Error: server_error (500) · step: list_sites · db: 42501": code, HTTP status, step and database code only. */
 export function errorCodeLabel(error: unknown): string {
   const code = error instanceof PublishError && SAFE_CODE.test(error.code) ? error.code : 'unknown';
   const status = error instanceof PublishError ? error.details.httpStatus : undefined;
   const step = error instanceof PublishError ? error.details.step : undefined;
+  const db = error instanceof PublishError ? error.details.db : undefined;
+  const cf = error instanceof PublishError ? error.details.cf : undefined;
 
   return `Error: ${code}${typeof status === 'number' ? ` (${status})` : ''}${
     typeof step === 'string' && SAFE_CODE.test(step) ? ` · step: ${step}` : ''
+  }${typeof db === 'string' && /^[A-Z0-9]{2,10}$/.test(db) ? ` · db: ${db}` : ''}${
+    typeof cf === 'string' && /^[0-9]{3}(?::[0-9,]{1,40})?$/.test(cf) ? ` · cf: ${cf}` : ''
   }`;
 }
 

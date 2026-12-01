@@ -382,7 +382,7 @@ describe('POST /api/publish', () => {
 
     // the deploy: completion token, SPA fallback, the _headers file, and only our fixed module
     const form = cloudflare.calls[2].body as FormData;
-    const metadata = JSON.parse(await (form.get('metadata') as Blob).text());
+    const metadata = JSON.parse(form.get('metadata') as string);
     expect(metadata.assets).toEqual({
       jwt: 'completion-jwt',
       config: {
@@ -684,13 +684,63 @@ describe('unexpected failures: JSON with the step name and one safe log line (Ta
       action: 'publish',
       step: 'check_rate_limit',
       name: 'DatabaseError',
-      message: "PGRST205: Could not find the table 'public.publish_events' in the schema cache",
+      db: 'PGRST205',
+      message: "Could not find the table 'public.publish_events' in the schema cache",
     });
 
     for (const secret of ['cf-token-secret', 'sb_secret_x', 'token-1', 'contentBase64']) {
       expect(lines[0]).not.toContain(secret);
     }
 
+    logs.mockRestore();
+  });
+
+  it('the live bug: no grant for the server on published_sites (42501) at list_sites, with the db code', async () => {
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const deps = failingTable('published_sites', {
+      code: '42501',
+      message: 'permission denied for table published_sites',
+    });
+
+    const response = await listSites(request('GET'), deps);
+    const json = await response.json();
+
+    expect(response.status).toBe(500);
+    expect(json).toMatchObject({
+      error: 'server_error',
+      step: 'list_sites',
+      db: '42501',
+      detail: 'permission denied for table published_sites',
+    });
+
+    const line = JSON.parse(String(logs.mock.calls.find(([text]) => String(text).includes('publish_failed'))?.[0]));
+    expect(line).toEqual({
+      event: 'publish_failed',
+      action: 'list',
+      step: 'list_sites',
+      name: 'DatabaseError',
+      db: '42501',
+      message: 'permission denied for table published_sites',
+    });
+    logs.mockRestore();
+  });
+
+  it('cuts the database message to 120 characters, removes key-like text, and drops an odd db code', async () => {
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const long = `failed for key=sb_secret_abcdefghijklmnop ${'x'.repeat(300)}`;
+
+    const response = await listSites(
+      request('GET'),
+      failingTable('published_sites', { code: 'bad code!', message: long }),
+    );
+
+    const json = (await response.json()) as Record<string, string>;
+
+    expect(json.db).toBeUndefined();
+    expect(json.detail.length).toBeLessThanOrEqual(120);
+    expect(json.detail).not.toContain('sb_secret');
+    expect(String(logs.mock.calls.at(-1)?.[0])).not.toContain('sb_secret');
     logs.mockRestore();
   });
 
@@ -744,5 +794,47 @@ describe('unexpected failures: JSON with the step name and one safe log line (Ta
       expect(response.status).toBe(503);
       expect(await response.json()).toMatchObject({ code: 'publish_unavailable', step: 'load_settings' });
     }
+  });
+});
+
+describe('Cloudflare failures name their step and Cloudflare code (Task 10E-fix3)', () => {
+  it.each([
+    ['session', 'cloudflare_session'],
+    ['upload', 'cloudflare_upload'],
+    ['deploy', 'cloudflare_deploy'],
+    ['subdomain', 'cloudflare_subdomain'],
+  ] as const)('a failed %s step answers deploy_failed with step %s and cf "500:10000"', async (failAt, step) => {
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { deps } = setup({ failAt });
+    const response = await publishSite(request('POST', site()), deps);
+
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ code: 'deploy_failed', step, cf: '500:10000' });
+
+    const line = String(logs.mock.calls.find(([text]) => String(text).includes('publish_failed'))?.[0]);
+    expect(JSON.parse(line)).toMatchObject({ event: 'publish_failed', step, cf: '500:10000' });
+    expect(line).not.toContain('cf-token-secret');
+    logs.mockRestore();
+  });
+
+  it('a failed delete answers remove_failed with step cloudflare_delete', async () => {
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { deps } = setup({ sites: [liveSite('abcd1234')], failAt: 'delete' });
+
+    expect(await (await unpublishSite(request('DELETE', { slug: 'abcd1234' }), deps)).json()).toMatchObject({
+      code: 'remove_failed',
+      step: 'cloudflare_delete',
+      cf: '500:10000',
+    });
+    logs.mockRestore();
+  });
+
+  it('sends metadata as a plain form field, as in the official curl example', async () => {
+    const { deps, cloudflare } = setup();
+    await publishSite(request('POST', site()), deps);
+
+    const form = cloudflare.calls.find((call) => call.method === 'PUT')?.body as FormData;
+    expect(typeof form.get('metadata')).toBe('string');
+    expect((form.get('site.mjs') as File).type).toBe('application/javascript+module');
   });
 });

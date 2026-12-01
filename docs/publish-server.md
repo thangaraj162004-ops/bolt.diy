@@ -164,3 +164,42 @@ body, checking it and hashing the files does: roughly **10 ms per MB** of site.
 - Code: `app/lib/publish/client.ts` (calls and plain-language errors),
   `app/lib/publish/collect.ts` (build and read files), `app/lib/publish/flow.ts`,
   `app/components/publish/`.
+
+## Run migration 0007 in Supabase (Task 10E-fix3; needed once)
+
+`0007_publish_grants.sql` lets the server (the secret key, role `service_role`)
+read and write the publish tables. Without it, every publish fails at step
+`list_sites` with `db: 42501` (permission denied). It is safe to run again.
+
+1. Open **supabase.com** in Chrome and sign in.
+2. Open the project **"CodeApp AI"**.
+3. Open the menu (☰, top left) and tap **SQL Editor**.
+4. Tap **New query** (or **+**).
+5. In this repository, open `supabase/migrations/0007_publish_grants.sql`.
+   Tap **Raw**, then select all and copy.
+6. Paste it into the empty query box and tap **Run**. You should see
+   "Success. No rows returned".
+7. Check that it worked: tap **New query**, paste this, and tap **Run**:
+
+   ```sql
+   select table_name, privilege_type from information_schema.role_table_grants
+    where grantee = 'service_role' and table_name in ('published_sites', 'publish_events')
+    order by table_name, privilege_type;
+   ```
+
+   You should see rows for both tables (SELECT, INSERT, ...).
+8. In the app, open Deploy > Publish again.
+
+## Reading an error line
+
+The Publish dialog shows, for example,
+`Error: server_error (500) · step: list_sites · db: 42501`:
+- `step` is where it stopped;
+- `db` is the database error code (42501 = no permission: run 0007;
+  42P01 or PGRST205 = table missing: run 0006, then 0007);
+- `cf` is Cloudflare's HTTP status and error code (for example `403:10000` =
+  the token cannot do this: check that it has Workers Scripts: Edit on the
+  sites account).
+
+The Worker log has one matching `publish_failed` line. It never contains keys,
+tokens, headers or the request body.
