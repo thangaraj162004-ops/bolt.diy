@@ -212,6 +212,14 @@ export function PublishDialog({
                     : 'Checking your plan...'}
               </p>
 
+              <p className="mt-1 text-sm text-ca-elements-textSecondary" data-testid="publish-terms">
+                By publishing you agree to the{' '}
+                <a href="/terms-sites" target="_blank" rel="noopener noreferrer" className="underline">
+                  Terms for published sites
+                </a>
+                .
+              </p>
+
               {existing && (
                 <p
                   className="mt-1 break-all text-sm text-ca-elements-textSecondary"

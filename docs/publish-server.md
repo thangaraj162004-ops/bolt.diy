@@ -203,3 +203,52 @@ The Publish dialog shows, for example,
 
 The Worker log has one matching `publish_failed` line. It never contains keys,
 tokens, headers or the request body.
+
+## Safety tools (Task 10F)
+
+- **/report**: a public form (no sign-in). Fields: site link (prefilled from
+  `?site=`), reason, details (max 500 characters), optional reply email.
+  The limit is 5 reports per visitor per hour. The visitor is counted by a
+  one-way hash of their IP address; the address itself is never stored.
+  Saved in `abuse_reports`.
+- **/admin/sites**: for admins only. Admins are the emails in the Worker
+  secret `ADMIN_EMAILS`, comma separated, for example
+  `you@example.com, partner@example.com`. The server checks it on every admin
+  request: someone who is not signed in gets 401, and anyone else gets 403.
+  The page shows open reports and all sites, with these buttons:
+  - **Unpublish**: the same Cloudflare call as the owner's Unpublish;
+  - **Block this user** / **Unblock user**: kept in `publish_blocks`; a blocked
+    user's publish answers "This account can no longer publish sites";
+  - **Close report**.
+
+  Each action is saved in `publish_events` with `admin_id`.
+- **/terms-sites**: the terms for published sites. They are a DRAFT, to be
+  reviewed with a lawyer before launch. They are linked from the Publish
+  dialog, My sites, the start page footer and the report page. The footer
+  also has "Report abuse".
+
+### Run migration 0008 in Supabase (needed once)
+
+1. Open **supabase.com** in Chrome and sign in, then open the project
+   **"CodeApp AI"**.
+2. Open the menu (☰), tap **SQL Editor**, then **New query**.
+3. In this repository, open `supabase/migrations/0008_abuse_reports.sql`, tap
+   **Raw**, select all and copy.
+4. Paste it into the query box and tap **Run**. You should see
+   "Success. No rows returned". It is safe to run again.
+5. Check: **New query**, paste this, and tap **Run**:
+
+   ```sql
+   select table_name from information_schema.tables
+    where table_schema = 'public' and table_name in ('abuse_reports', 'publish_blocks');
+   ```
+
+   You should see two rows.
+
+### Add the ADMIN_EMAILS secret in Cloudflare
+
+Cloudflare dashboard > **Workers & Pages** > **codeapp-ai** > **Settings** >
+**Variables and Secrets** > **Add**. Choose type **Secret**, name
+`ADMIN_EMAILS`, and for the value the email you sign in to CodeApp AI with.
+Use commas to add more than one. Then **Deploy**. Without it, nobody is an
+admin.

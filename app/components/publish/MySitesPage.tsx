@@ -232,6 +232,15 @@ export function MySitesPage({ open, onClose, onSignIn, onBuy, fetchFn, now }: My
               ))}
             </ul>
           )}
+          <p className="mt-6 text-center text-sm text-ca-elements-textSecondary" data-testid="my-sites-terms">
+            <a href="/terms-sites" className="underline">
+              Terms for published sites
+            </a>
+            {' · '}
+            <a href="/report" className="underline">
+              Report abuse
+            </a>
+          </p>
         </div>
       </div>
 

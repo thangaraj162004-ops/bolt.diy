@@ -51,6 +51,11 @@ function fakeSupabase(tables: Record<string, Row[]>, users: Record<string, strin
       return this;
     }
 
+    in(column: string, values: unknown[]) {
+      this._filters.push((row) => values.includes(row[column]));
+      return this;
+    }
+
     gte(column: string, value: string) {
       this._filters.push((row) => String(row[column]) >= value);
       return this;

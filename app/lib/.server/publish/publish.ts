@@ -71,6 +71,7 @@ export type PublishErrorCode =
   | 'bad_path'
   | 'bad_file_type'
   | 'site_not_found'
+  | 'publish_blocked'
   | 'deploy_failed'
   | 'remove_failed'
   | 'server_error';
@@ -94,6 +95,10 @@ const ERRORS: Record<PublishErrorCode, { status: number; message: string }> = {
   bad_path: { status: 400, message: 'A file name is not allowed.' },
   bad_file_type: { status: 400, message: 'This file type cannot be published.' },
   site_not_found: { status: 404, message: 'This site was not found.' },
+  publish_blocked: {
+    status: 403,
+    message: 'This account can no longer publish sites. If you think this is a mistake, contact support.',
+  },
   deploy_failed: { status: 502, message: 'Could not publish the site. Please try again.' },
   remove_failed: { status: 502, message: 'Could not remove the site. Please try again.' },
   server_error: { status: 500, message: 'Something went wrong. Please try again.' },
@@ -134,7 +139,7 @@ function readSupabaseUrl(env: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
-interface PublishConfig {
+export interface PublishConfig {
   sites: SitesConfig;
   subdomain: string;
   supabaseUrl: string;
@@ -142,7 +147,7 @@ interface PublishConfig {
 }
 
 /** The configuration, or undefined (the names of missing values are logged, never the values). */
-function readConfig(env: unknown): PublishConfig | undefined {
+export function readConfig(env: unknown): PublishConfig | undefined {
   const values = Object.fromEntries(SECRET_NAMES.map((name) => [name, readRuntime(name, env)])) as Record<
     SecretName,
     string | undefined
@@ -171,14 +176,17 @@ function readConfig(env: unknown): PublishConfig | undefined {
   };
 }
 
-function adminClient(deps: PublishDeps, config: PublishConfig): SupabaseClient {
+export function adminClient(deps: PublishDeps, config: PublishConfig): SupabaseClient {
   return (deps.createSupabase ?? createClient)(config.supabaseUrl, config.secretKey, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
 }
 
 /** The signed-in user (Supabase access token in the Authorization header), checked with Supabase Auth. */
-async function requireUser(request: Request, admin: SupabaseClient): Promise<{ id: string } | undefined> {
+export async function requireUser(
+  request: Request,
+  admin: SupabaseClient,
+): Promise<{ id: string; email?: string } | undefined> {
   const token = getBearerToken(request);
 
   if (!token) {
@@ -187,7 +195,7 @@ async function requireUser(request: Request, admin: SupabaseClient): Promise<{ i
 
   try {
     const { data, error } = await admin.auth.getUser(token);
-    return error || !data.user ? undefined : { id: data.user.id };
+    return error || !data.user ? undefined : { id: data.user.id, email: data.user.email ?? undefined };
   } catch {
     return undefined;
   }
@@ -321,6 +329,17 @@ export function randomSlug(): string {
   return Array.from(random.subarray(1, 1 + length), (value) => SLUG_ALPHABET[value % SLUG_ALPHABET.length]).join('');
 }
 
+/** True when an admin has blocked this user from publishing (publish_blocks, 0008). */
+export async function isBlocked(admin: SupabaseClient, userId: string): Promise<boolean> {
+  const { data, error } = await admin.from('publish_blocks').select('user_id').eq('user_id', userId).maybeSingle();
+
+  if (error) {
+    throw databaseError(error);
+  }
+
+  return Boolean(data);
+}
+
 interface Profile {
   plan: string | null;
   plan_until: string | null;
@@ -350,7 +369,7 @@ async function countRows(query: PromiseLike<{ count: number | null; error: unkno
   return count ?? 0;
 }
 
-interface SiteRow {
+export interface SiteRow {
   slug: string;
   title: string;
   status: 'live' | 'removed';
@@ -362,9 +381,10 @@ interface SiteRow {
   removed_at: string | null;
 }
 
-const SITE_COLUMNS = 'slug, title, status, file_count, total_bytes, project_id, created_at, updated_at, removed_at';
+export const SITE_COLUMNS =
+  'slug, title, status, file_count, total_bytes, project_id, created_at, updated_at, removed_at';
 
-function siteView(row: SiteRow, subdomain: string) {
+export function siteView(row: SiteRow, subdomain: string) {
   return {
     slug: row.slug,
     title: row.title,
@@ -404,9 +424,15 @@ export type FailStep =
   | 'deploy'
   | 'save_site'
   | 'remove_site'
-  | 'list_sites';
+  | 'list_sites'
+  | 'check_block'
+  | 'check_admin'
+  | 'save_report'
+  | 'admin_action';
 
-interface StepTracker {
+export type FailAction = 'publish' | 'unpublish' | 'list' | 'report' | 'admin';
+
+export interface StepTracker {
   step: FailStep;
 }
 
@@ -425,7 +451,7 @@ class DatabaseError extends Error {
 const DB_CODE = /^[A-Z0-9]{2,10}$/;
 
 /** A Supabase (PostgREST) error as a DatabaseError with its safe code and message. */
-function databaseError(error: unknown): DatabaseError {
+export function databaseError(error: unknown): DatabaseError {
   const record = (error && typeof error === 'object' ? error : {}) as { code?: unknown; message?: unknown };
   const code = typeof record.code === 'string' && DB_CODE.test(record.code) ? record.code : undefined;
 
@@ -438,7 +464,7 @@ function databaseError(error: unknown): DatabaseError {
  * removed; never headers or the request body), and a 500 JSON answer with the
  * same step, db code and short message.
  */
-export function stepFailure(action: 'publish' | 'unpublish' | 'list', step: FailStep, error: unknown): Response {
+export function stepFailure(action: FailAction, step: FailStep, error: unknown): Response {
   const name = error instanceof Error ? error.name : typeof error;
   const raw = error instanceof Error ? error.message : String(error);
   const message = sanitizeProviderMessage(raw, 120);
@@ -465,8 +491,8 @@ export function stepFailure(action: 'publish' | 'unpublish' | 'list', step: Fail
  * deploy_failed / remove_failed answer with the Cloudflare step and its HTTP
  * status and error codes (for example step "cloudflare_deploy", cf "403:10000").
  */
-function cloudflareFailure(
-  action: 'publish' | 'unpublish',
+export function cloudflareFailure(
+  action: 'publish' | 'unpublish' | 'admin',
   code: 'deploy_failed' | 'remove_failed',
   error: unknown,
 ): Response {
@@ -486,10 +512,7 @@ function cloudflareFailure(
 }
 
 /** Runs a handler; anything it throws becomes stepFailure with the step it had reached. */
-async function withSteps(
-  action: 'publish' | 'unpublish' | 'list',
-  run: (at: StepTracker) => Promise<Response>,
-): Promise<Response> {
+export async function withSteps(action: FailAction, run: (at: StepTracker) => Promise<Response>): Promise<Response> {
   const at: StepTracker = { step: 'load_settings' };
 
   try {
@@ -528,6 +551,13 @@ async function publishSteps(request: Request, deps: PublishDeps, at: StepTracker
   const fetchFn = deps.fetch ?? fetch;
 
   {
+    // an admin can take publishing away from an account (Task 10F)
+    at.step = 'check_block';
+
+    if (await isBlocked(admin, user.id)) {
+      return publishError('publish_blocked');
+    }
+
     at.step = 'read_plan';
 
     const plan = await activePlan(admin, user.id, now);
@@ -546,6 +576,7 @@ async function publishSteps(request: Request, deps: PublishDeps, at: StepTracker
         .from('publish_events')
         .select('id', { count: 'exact', head: true })
         .eq('user_id', user.id)
+        .in('action', ['publish', 'update'])
         .gte('created_at', hourAgo),
     );
 
@@ -555,6 +586,7 @@ async function publishSteps(request: Request, deps: PublishDeps, at: StepTracker
         .from('publish_events')
         .select('created_at')
         .eq('user_id', user.id)
+        .in('action', ['publish', 'update'])
         .gte('created_at', hourAgo)
         .order('created_at', { ascending: true })
         .limit(1)
