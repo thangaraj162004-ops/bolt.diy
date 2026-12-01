@@ -19,6 +19,17 @@ export const CANNOT_RUN_EXIT_CODE = 127;
 export const MAX_IDENTICAL_FAILURES = 2;
 
 /**
+ * A patch conflict (the file changed since it was read) is retried once with the
+ * file's fresh content and revision (the patch tool sends both back); a second
+ * conflict on the same file stops the agent with a clear message.
+ */
+export const MAX_PATCH_CONFLICTS = 2;
+
+function isPatchConflict(output: Record<string, unknown> | undefined, error: string): boolean {
+  return output?.conflict === true || /patch conflict/i.test(error);
+}
+
+/**
  * Helper or check files an agent sometimes writes into the user's project to
  * test something (for example src/test-check.ts). They must not stay there.
  * Matches whole name parts only: "checkout.tsx" or "spellcheck.ts" do not count.
@@ -116,6 +127,12 @@ export function getAgentLoopProgress(messages: AnyMessage[], enabled: boolean) {
   let previewErrorEpisodes = 0;
   let previewStillFailing: string | undefined;
 
+  // patch conflicts per file; the latest unresolved one; a file that conflicted twice
+  const patchConflicts = new Map<string, number>();
+
+  let patchConflict: string | undefined;
+  let patchGaveUp: string | undefined;
+
   // helper files the agent created in this task and has not deleted yet
   const helperFiles = new Set<string>();
 
@@ -162,9 +179,28 @@ export function getAgentLoopProgress(messages: AnyMessage[], enabled: boolean) {
         }
       };
 
+      const notePatchConflict = (error: string) => {
+        if (name !== 'project_patch_file' || !isPatchConflict(output, error)) {
+          return;
+        }
+
+        const target = output?.path ?? input?.path;
+        const path = typeof target === 'string' && target.trim() ? target.trim() : 'the file';
+        const count = (patchConflicts.get(path) ?? 0) + 1;
+        patchConflicts.set(path, count);
+        patchConflict = path;
+
+        if (count >= MAX_PATCH_CONFLICTS) {
+          patchGaveUp ??= path;
+        }
+      };
+
       if (name.startsWith('project_') && state === 'output-error') {
         lastFailure = position;
-        noteFailure(errorText(output) || String((part as { errorText?: unknown }).errorText ?? ''));
+
+        const error = errorText(output) || String((part as { errorText?: unknown }).errorText ?? '');
+        noteFailure(error);
+        notePatchConflict(error);
       }
 
       if (state !== 'output-available' || !output) {
@@ -222,6 +258,7 @@ export function getAgentLoopProgress(messages: AnyMessage[], enabled: boolean) {
 
       if (failed && name.startsWith('project_')) {
         noteFailure(errorText(output) || `exit ${String(output.exitCode ?? '')}`);
+        notePatchConflict(errorText(output));
       }
 
       if (name === 'project_stop_process' && output.stopped === true && output.purpose === 'run') {
@@ -261,6 +298,10 @@ export function getAgentLoopProgress(messages: AnyMessage[], enabled: boolean) {
           (output.written === true || output.patched === true || output.deleted === true)
         ) {
           lastEdit = position;
+        }
+
+        if (name === 'project_patch_file' && output.patched === true && patchConflict === (outputPath ?? input?.path)) {
+          patchConflict = undefined;
         }
       }
 
@@ -329,11 +370,13 @@ export function getAgentLoopProgress(messages: AnyMessage[], enabled: boolean) {
   // one short sentence for the user when the agent stops instead of looping
   const stopReason = cannotRun
     ? `${cannotRun} cannot run in the browser preview, so I stopped here.`
-    : previewStillFailing
-      ? `The preview still shows an error after one fix (${previewStillFailing.slice(0, 160)}), so I stopped here.`
-      : repeatedFailure
-        ? `The same step failed twice (${repeatedFailure.slice(0, 120)}), so I stopped here.`
-        : undefined;
+    : patchGaveUp
+      ? `The edit to ${patchGaveUp.slice(0, 120)} failed twice because the file did not match what I expected (patch conflict), so I stopped here.`
+      : previewStillFailing
+        ? `The preview still shows an error after one fix (${previewStillFailing.slice(0, 160)}), so I stopped here.`
+        : repeatedFailure
+          ? `The same step failed twice (${repeatedFailure.slice(0, 120)}), so I stopped here.`
+          : undefined;
 
   const status = !active
     ? 'inactive'
@@ -357,6 +400,7 @@ export function getAgentLoopProgress(messages: AnyMessage[], enabled: boolean) {
     tested,
     previewError,
     stopReason,
+    patchConflict: lastFailure > lastEdit ? patchConflict : undefined,
     helperFiles: [...helperFiles],
     steps,
     evidence,
@@ -433,15 +477,17 @@ export function getAgentLoopInstructions(progress: ReturnType<typeof getAgentLoo
       ? `Delete the helper files you created (${progress.helperFiles.join(', ')}) with project_delete_path; they must not stay in the user's project.`
       : progress.previewError
         ? `The preview shows an error: ${progress.previewError}. Fix its cause once (read the file, patch it), then check the preview again.`
-        : progress.needsRepair
-          ? 'Repair the latest failed project tool action. Use its exact error, reread the file if needed, and retry only after correcting the cause. Do not run or complete yet.'
-          : !progress.edited
-            ? 'Use project_patch_file or project_write_file now to implement the requested change. Do not answer in prose or call agent_complete yet.'
-            : !progress.ran
-              ? 'Run the changed app now with project_run_command and purpose="run" (for a web app, the dev server for the preview). Inspect its output and previewError.'
-              : progress.plan?.requiresPreview && !progress.previewReady
-                ? 'Start or inspect the app preview now. Confirm it is running before completing.'
-                : 'Call agent_complete alone and report every recorded criterion by its exact ID. The server attaches evidence from successful project tool calls automatically; do not provide process IDs, command names, or guessed evidence IDs.';
+        : progress.needsRepair && progress.patchConflict
+          ? `The patch to ${progress.patchConflict} had a conflict: the file changed since you read it. The failed tool result already contains the file's current content and revision. Retry the patch ONCE: use that revision as expectedRevision and copy oldText exactly from that content. If it conflicts again, the task stops.`
+          : progress.needsRepair
+            ? 'Repair the latest failed project tool action. Use its exact error, reread the file if needed, and retry only after correcting the cause. Do not run or complete yet.'
+            : !progress.edited
+              ? 'Use project_patch_file or project_write_file now to implement the requested change. Do not answer in prose or call agent_complete yet.'
+              : !progress.ran
+                ? 'Run the changed app now with project_run_command and purpose="run" (for a web app, the dev server for the preview). Inspect its output and previewError.'
+                : progress.plan?.requiresPreview && !progress.previewReady
+                  ? 'Start or inspect the app preview now. Confirm it is running before completing.'
+                  : 'Call agent_complete alone and report every recorded criterion by its exact ID. The server attaches evidence from successful project tool calls automatically; do not provide process IDs, command names, or guessed evidence IDs.';
 
   return `Follow Plan -> edit -> run -> check the preview -> repair. Record a short plan and observable completion criteria with agent_plan. Inspect relevant files, then use small exact patches. Run the app with purpose run; use an existing live server for follow-up UI edits. This is a browser preview: the only checks are that the preview builds and shows no error (see previewReady and previewError in command results). Do not run lint, test, typecheck or other npm scripts: they cannot run here (exit code 127 means "cannot run here", and the task then stops). If the preview shows an error, fix its cause once. Never add helper or check files (such as src/test-check.ts) to the user's project; delete any you created. Call agent_complete alone and report each planned criterion by its exact ID; the server attaches evidence from successful project tool calls automatically. A plan or started process alone is not completion. Do not invent passing checks. If work cannot proceed, report outcome blocked with a concrete reason.
 NEXT REQUIRED ACTION: ${nextAction}

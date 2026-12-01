@@ -380,7 +380,8 @@ export function createAgentStreamRecovery(onRetry: (reason: 'tool-call' | 'provi
   const onError: StreamTextOnErrorRetryCallback = ({ error }) => {
     firstError ??= error;
 
-    if (retried || ToolChoiceViolationError.isInstance(error)) {
+    // a busy error already had its 2 waits and retries (withBusyRetries)
+    if (retried || ToolChoiceViolationError.isInstance(error) || busyRetriesWereUsed(error)) {
       return undefined;
     }
 
@@ -448,4 +449,306 @@ export function withoutRateLimitRetries(model: LanguageModel): LanguageModel {
       wrapStream: ({ doStream }) => Promise.resolve(doStream()).catch(noRetry),
     },
   });
+}
+
+/** Waits before the 1st and 2nd automatic retry when the provider is busy (Task 9G). */
+export const BUSY_RETRY_DELAYS_MS = [5_000, 15_000] as const;
+
+/** Set on an error after the busy retries were used up, so nothing retries it again. */
+const busyRetriesUsed = new WeakSet<object>();
+
+export function busyRetriesWereUsed(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && busyRetriesUsed.has(error);
+}
+
+/** The provider's stream ended (or broke) before it said it was finished. */
+export class StreamCutError extends Error {
+  constructor(cause?: unknown) {
+    super('The AI stream was cut off before the reply finished.', { cause });
+    this.name = 'StreamCutError';
+  }
+}
+
+/**
+ * True for "busy" errors that are worth waiting for: HTTP 5xx (503 "overloaded"),
+ * a network failure, or a stream cut in the middle. Never a 429 (limit), any
+ * other 4xx, a timeout (handled elsewhere), or the user pressing Stop.
+ */
+export function isBusyError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+
+  const name = (error as { name?: unknown }).name;
+  const status = (error as { statusCode?: unknown }).statusCode;
+
+  if (name === 'AbortError' || name === 'TimeoutError' || busyRetriesUsed.has(error)) {
+    return false;
+  }
+
+  if (typeof status === 'number') {
+    return status >= 500 && status < 600;
+  }
+
+  if (error instanceof StreamCutError) {
+    return true;
+  }
+
+  const message = error instanceof Error ? error.message : '';
+
+  return /fetch failed|network|terminated|socket hang up|econnreset|econnrefused|overloaded|unavailable|\b50[0-4]\b/i.test(
+    message,
+  );
+}
+
+function markRetriesUsed(error: unknown) {
+  if (error && typeof error === 'object') {
+    busyRetriesUsed.add(error);
+
+    // the SDK's own call retries must not repeat it a third time
+    try {
+      Object.defineProperty(error, 'isRetryable', { value: false, configurable: true });
+    } catch {
+      // frozen error: the SDK may retry it, which is harmless
+    }
+  }
+
+  return error;
+}
+
+function sleep(ms: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export interface BusyRetryOptions {
+  /** Called just before each wait: attempt 1 or 2, and the wait in ms. */
+  onRetry: (attempt: number, delayMs: number) => void;
+
+  /**
+   * Hold each model step back until it finished, so a step that breaks in the
+   * middle is replayed cleanly (agent steps). Without it, a step that broke
+   * after part of the reply was shown is not replayed (it would repeat text).
+   */
+  holdUntilFinished?: boolean;
+  delaysMs?: readonly number[];
+}
+
+/**
+ * Google 503 or a stream cut: wait 5 s, then 15 s, and try the same step again
+ * (at most 2 retries per step). Earlier steps, and the files they created, are
+ * kept: only the step that failed is asked again. A 429 is never retried.
+ */
+export function withBusyRetries(model: LanguageModel, options: BusyRetryOptions): LanguageModel {
+  if (typeof model === 'string') {
+    return model;
+  }
+
+  const delays = options.delaysMs ?? BUSY_RETRY_DELAYS_MS;
+  const normalized = wrapLanguageModel({ model, middleware: [] });
+  type StreamResult = Awaited<ReturnType<typeof normalized.doStream>>;
+  type Part = StreamResult['stream'] extends ReadableStream<infer T> ? T : never;
+
+  const doStream = async (params: Parameters<typeof normalized.doStream>[0]): Promise<StreamResult> => {
+    const signal = params.abortSignal;
+
+    let retries = 0;
+
+    /** Waits before the next retry; false when the error must not (or can no longer) be retried. */
+    const waitForRetry = async (error: unknown) => {
+      if (retries >= delays.length || !isBusyError(error) || signal?.aborted) {
+        return false;
+      }
+
+      const delay = delays[retries++];
+      options.onRetry(retries, delay);
+      await sleep(delay, signal);
+
+      return true;
+    };
+
+    const call = async (): Promise<StreamResult> => {
+      for (;;) {
+        try {
+          return await normalized.doStream(params);
+        } catch (error) {
+          if (!(await waitForRetry(error))) {
+            throw retries > 0 && isBusyError(error) ? markRetriesUsed(error) : error;
+          }
+        }
+      }
+    };
+
+    const first = await call();
+
+    let reader: ReadableStreamDefaultReader<Part> | undefined = first.stream.getReader();
+    let cancelled = false;
+
+    return {
+      ...first,
+      stream: new ReadableStream<Part>({
+        async start(controller) {
+          const openText = new Set<string>();
+          const openReasoning = new Set<string>();
+
+          let held: Part[] = [];
+          let shown = false;
+          let attempt = 0;
+
+          const show = (part: Part) => {
+            if (part.type === 'text-start') {
+              openText.add(part.id);
+            } else if (part.type === 'text-end') {
+              openText.delete(part.id);
+            } else if (part.type === 'reasoning-start') {
+              openReasoning.add(part.id);
+            } else if (part.type === 'reasoning-end') {
+              openReasoning.delete(part.id);
+            }
+
+            if (!['stream-start', 'response-metadata', 'raw'].includes(part.type)) {
+              shown = true;
+            }
+
+            controller.enqueue(part);
+          };
+
+          const giveUp = (error: unknown) => {
+            for (const part of held) {
+              show(part);
+            }
+
+            held = [];
+            controller.enqueue({ type: 'error', error: retries > 0 ? markRetriesUsed(error) : error } as Part);
+            controller.close();
+          };
+
+          try {
+            for (;;) {
+              let failure: unknown;
+              let finished = false;
+
+              try {
+                for (;;) {
+                  const { done, value } = await reader!.read();
+
+                  if (done) {
+                    break;
+                  }
+
+                  // a retried step must not repeat its stream-start (warnings)
+                  if (attempt > 0 && value.type === 'stream-start') {
+                    continue;
+                  }
+
+                  if (value.type === 'error') {
+                    failure = value.error;
+                    break;
+                  }
+
+                  if (value.type === 'finish') {
+                    finished = true;
+
+                    for (const part of held) {
+                      show(part);
+                    }
+
+                    held = [];
+                    show(value);
+                    break;
+                  }
+
+                  if (options.holdUntilFinished) {
+                    held.push(value);
+                  } else {
+                    show(value);
+                  }
+                }
+              } catch (error) {
+                failure = new StreamCutError(error);
+              }
+
+              if (cancelled) {
+                return;
+              }
+
+              if (finished) {
+                void reader!.cancel().catch(() => undefined);
+                controller.close();
+
+                return;
+              }
+
+              failure ??= new StreamCutError();
+              void reader!.cancel(failure).catch(() => undefined);
+
+              // part of this step is already on screen: replaying it would repeat it
+              if (shown || !(await waitForRetry(failure))) {
+                giveUp(failure);
+                return;
+              }
+
+              held = [];
+
+              for (const id of openText) {
+                controller.enqueue({ type: 'text-end', id } as Part);
+              }
+
+              for (const id of openReasoning) {
+                controller.enqueue({ type: 'reasoning-end', id } as Part);
+              }
+
+              openText.clear();
+              openReasoning.clear();
+              attempt++;
+
+              let next: StreamResult;
+
+              try {
+                next = await call();
+              } catch (error) {
+                giveUp(error);
+                return;
+              }
+
+              if (cancelled) {
+                await next.stream.cancel().catch(() => undefined);
+                return;
+              }
+
+              reader = next.stream.getReader();
+            }
+          } catch (error) {
+            // aborted while waiting (the user pressed Stop)
+            if (!cancelled) {
+              controller.enqueue({ type: 'error', error } as Part);
+              controller.close();
+            }
+          }
+        },
+        async cancel(reason) {
+          cancelled = true;
+          await reader?.cancel(reason).catch(() => undefined);
+          reader = undefined;
+        },
+      }),
+    };
+  };
+
+  return wrapLanguageModel({ model: normalized, middleware: { wrapStream: ({ params }) => doStream(params) } });
 }

@@ -102,6 +102,9 @@ export function createAgentLoopTools<TaskToolName extends string = never>(
 
   return {
     tools,
+
+    /** The agent's state as of its latest step (for the final "why I stopped" message). */
+    getProgress: () => getAgentLoopProgress(currentMessages, enabled),
     prepareStep: ({
       steps,
       initialInstructions,

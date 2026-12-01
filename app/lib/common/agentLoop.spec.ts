@@ -405,3 +405,61 @@ describe('helper files the agent created (Task 11F)', () => {
     expect(getAgentLoopProgress([user, response(planned, patched, run, complete)], true).helperFiles).toEqual([]);
   });
 });
+
+describe('patch conflict: re-read and retry once, then stop with a clear message (Task 9G)', () => {
+  const conflict = (id: string, path = 'src/main.tsx') =>
+    result(
+      'project_patch_file',
+      {
+        isError: true,
+        conflict: true,
+        path,
+        revision: 'a'.repeat(64),
+        content: 'fresh content',
+        error: 'Patch conflict: the file changed or expectedContent was copied incorrectly.',
+      },
+      id,
+    );
+
+  it('after the first conflict the agent goes on and is told to retry once with the fresh revision', () => {
+    const progress = getAgentLoopProgress([user, response(planned, conflict('c1'))], true);
+
+    expect(progress.status).toBe('pending');
+    expect(progress.patchConflict).toBe('src/main.tsx');
+    expect(getAgentLoopInstructions(progress)).toContain('Retry the patch ONCE');
+    expect(getAgentLoopInstructions(progress)).toContain('expectedRevision');
+  });
+
+  it('a retry that works clears the conflict', () => {
+    const fixed = result('project_patch_file', { path: 'src/main.tsx', patched: true, changed: true }, 'p2');
+    const progress = getAgentLoopProgress([user, response(planned, conflict('c1'), fixed)], true);
+
+    expect(progress.status).toBe('pending');
+    expect(progress.patchConflict).toBeUndefined();
+    expect(progress.needsRepair).toBe(false);
+  });
+
+  it('a second conflict on the same file stops the agent with a clear reason', () => {
+    const progress = getAgentLoopProgress([user, response(planned, conflict('c1')), response(conflict('c2'))], true);
+
+    expect(progress.status).toBe('stopped');
+    expect(progress.stopReason).toContain('src/main.tsx');
+    expect(progress.stopReason).toContain('patch conflict');
+    expect(getAgentLoopInstructions(progress)).toContain('Stop using tools');
+  });
+
+  it('also counts a conflict reported only as an error text (older browsers)', () => {
+    const plain = (id: string) => ({
+      type: 'tool-project_patch_file',
+      toolCallId: id,
+      state: 'output-available',
+      input: { path: 'src/main.tsx' },
+      output: { isError: true, error: 'Patch conflict: oldText was not found.' },
+    });
+
+    const progress = getAgentLoopProgress([user, response(planned, plain('a'), plain('b'))], true);
+
+    expect(progress.status).toBe('stopped');
+    expect(progress.stopReason).toContain('src/main.tsx');
+  });
+});

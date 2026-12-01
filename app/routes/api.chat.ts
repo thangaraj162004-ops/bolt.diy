@@ -25,6 +25,7 @@ import {
   chatRequestSchema,
   parseBody,
 } from '~/lib/.server/api/schemas';
+import { withFinalStopMessage } from '~/lib/.server/api/stop-message';
 import { FOLLOW_UP_HEADER, chargeChatRequest, createRefundOnFailure, isReplyChunk } from '~/lib/.server/credits';
 import { createAgentLoopTools } from '~/lib/.server/llm/agent-loop';
 import { createAgentStreamRecovery } from '~/lib/.server/llm/agent-stream';
@@ -137,6 +138,13 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
   };
 
   let progressCounter: number = 1;
+
+  // for the final "why I stopped" message (Task 9G)
+  let lastStreamError: unknown;
+  let getAgentProgress: () => ReturnType<typeof getAgentLoopProgress> | undefined = () => undefined;
+
+  const lastUserMessage = messages.filter((message) => message.role === 'user').slice(-1)[0];
+  const providerName = lastUserMessage ? extractPropertiesFromMessage(lastUserMessage).provider : undefined;
 
   try {
     const mcpService = MCPService.getInstance();
@@ -355,6 +363,7 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
         );
 
         const agentTools = agentProgress.status !== 'inactive' ? agentLoop.tools : {};
+        getAgentProgress = agentLoop.getProgress;
 
         const pluginAndProjectToolNames = [
           ...Object.keys(projectTools),
@@ -393,9 +402,25 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
 
         const recovery = createAgentStreamRecovery(notifyRetry);
 
+        // Google 503 or a stream cut: one small line while the same step is retried
+        const notifyBusyRetry = ({ provider }: { provider: string }) => {
+          writer.write({
+            type: 'data-progress',
+            data: {
+              type: 'progress',
+              label: 'response',
+              status: 'in-progress',
+              order: progressCounter++,
+              message: `${provider} was busy, retrying...`,
+            } satisfies ProgressAnnotation,
+          });
+        };
+
         const mapStreamError = (error: unknown) => {
           void refund.onFailure(error);
-          return toSafeStreamErrorMessage(recoveringAgent ? recovery.getError(error) : error);
+          lastStreamError = recoveringAgent ? recovery.getError(error) : error;
+
+          return toSafeStreamErrorMessage(lastStreamError);
         };
 
         const options: Omit<StreamingOptions, 'messages'> = {
@@ -429,6 +454,7 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
           ...(recoveringAgent
             ? { streamRetries: 0, onError: recovery.onError, onToolCallRetry: () => notifyRetry('tool-call') }
             : {}),
+          onBusyRetry: notifyBusyRetry,
 
           abortSignal: request.signal,
           telemetry: { functionId: 'ca-chat' },
@@ -641,9 +667,21 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
       },
       onError: (error: any) => {
         void refund.onFailure(error);
+        lastStreamError = error;
+
         return toSafeStreamErrorMessage(error);
       },
     });
+
+    // never end silently: an error or an empty last step gets one short "why I stopped" message
+    const shownStream = uiStream.pipeThrough(
+      withFinalStopMessage({
+        getError: () => lastStreamError,
+        getProgress: () => getAgentProgress(),
+        provider: providerName,
+        isAborted: () => request.signal.aborted,
+      }),
+    );
 
     /*
      * createUIMessageStreamResponse sets the whole SSE header set, including
@@ -652,7 +690,7 @@ async function chatAction({ context, request }: ActionFunctionArgs) {
      * `Text-Encoding: chunked` is meaningless on the Fetch API and was dropped.
      */
     return createUIMessageStreamResponse({
-      stream: uiStream,
+      stream: shownStream,
       keepAliveMs: 15_000,
 
       // a paid message gets a signed token; the browser sends it back with its free follow-up steps

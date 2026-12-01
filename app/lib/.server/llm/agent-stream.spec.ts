@@ -11,9 +11,13 @@ import {
 import { MockLanguageModelV4 } from 'ai/test';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  BUSY_RETRY_DELAYS_MS,
+  busyRetriesWereUsed,
   createAgentStreamRecovery,
+  isBusyError,
   withAgentStreamDeadlines,
   withAgentToolCallRecovery,
+  withBusyRetries,
   withoutRateLimitRetries,
 } from './agent-stream';
 import { toSafeStreamErrorMessage } from '~/lib/.server/api/errors';
@@ -584,4 +588,241 @@ describe('HTTP 429 is never retried (Task 9F)', () => {
       expect(calls()).toBe(expectedCalls);
     }
   }, 20_000);
+});
+
+describe('Google busy (503) or a cut stream: 2 retries after 5 s and 15 s (Task 9G)', () => {
+  const apiError = (statusCode: number) =>
+    new APICallError({
+      message: statusCode === 429 ? 'Resource has been exhausted' : 'The model is overloaded.',
+      url: 'https://example.test',
+      requestBodyValues: {},
+      statusCode,
+      isRetryable: true,
+    });
+
+  const textStream = (text: string) =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue({ type: 'stream-start', warnings: [] });
+        controller.enqueue({ type: 'text-start', id: 't' });
+        controller.enqueue({ type: 'text-delta', id: 't', delta: text });
+        controller.enqueue({ type: 'text-end', id: 't' });
+        finish(controller);
+      },
+    });
+
+  const readAll = async (result: { stream: AsyncIterable<TextStreamPart<ToolSet>> }) => {
+    const parts: TextStreamPart<ToolSet>[] = [];
+
+    for await (const part of result.stream) {
+      parts.push(part);
+    }
+
+    return parts;
+  };
+
+  it('waits 5 s, then 15 s', () => {
+    expect(BUSY_RETRY_DELAYS_MS).toEqual([5_000, 15_000]);
+  });
+
+  it('knows which errors are worth waiting for', () => {
+    expect(isBusyError(apiError(503))).toBe(true);
+    expect(isBusyError(apiError(500))).toBe(true);
+    expect(isBusyError(new TypeError('fetch failed'))).toBe(true);
+    expect(isBusyError(apiError(429))).toBe(false);
+    expect(isBusyError(apiError(400))).toBe(false);
+    expect(isBusyError(new DOMException('stopped', 'AbortError'))).toBe(false);
+    expect(isBusyError(new DOMException('slow', 'TimeoutError'))).toBe(false);
+  });
+
+  it('retries a 503 twice with the 5 s and 15 s waits and then answers, with the "busy" notice each time', async () => {
+    vi.useFakeTimers();
+
+    let calls = 0;
+
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        if (calls++ < 2) {
+          throw apiError(503);
+        }
+
+        return { stream: textStream('Done.') };
+      },
+    });
+
+    const onRetry = vi.fn();
+    const result = streamText({ model: withBusyRetries(model, { onRetry }), prompt: 'hi', maxRetries: 2 });
+    const parts = readAll(result);
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    const all = await parts;
+    expect(calls).toBe(3);
+    expect(onRetry.mock.calls).toEqual([
+      [1, 5_000],
+      [2, 15_000],
+    ]);
+    expect(all.filter((part) => part.type === 'text-delta').map((part) => part.text)).toEqual(['Done.']);
+    expect(all.some((part) => part.type === 'error')).toBe(false);
+  });
+
+  it('stops after 2 retries, and the SDK does not retry the same 503 again', async () => {
+    let calls = 0;
+
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        calls++;
+        throw apiError(503);
+      },
+    });
+    const result = streamText({
+      model: withBusyRetries(model, { onRetry: vi.fn(), delaysMs: [1, 1] }),
+      prompt: 'hi',
+      maxRetries: 2,
+    });
+
+    const errors = (await readAll(result)).filter((part) => part.type === 'error');
+
+    expect(calls).toBe(3);
+    expect(errors).toHaveLength(1);
+    expect(busyRetriesWereUsed((errors[0] as { error: unknown }).error)).toBe(true);
+  });
+
+  it('never retries a 429 (usage limit)', async () => {
+    let calls = 0;
+
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        calls++;
+        throw apiError(429);
+      },
+    });
+
+    const onRetry = vi.fn();
+
+    const result = streamText({
+      model: withBusyRetries(withoutRateLimitRetries(model), { onRetry, delaysMs: [1, 1] }),
+      prompt: 'hi',
+      maxRetries: 2,
+    });
+    await readAll(result);
+
+    expect(calls).toBe(1);
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('replays a step that was cut in the middle, and keeps the earlier steps (the files already made)', async () => {
+    const writeFile = vi.fn(async (_input: { path?: string }) => ({ written: true }));
+
+    let calls = 0;
+
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        const attempt = calls++;
+
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: 'stream-start', warnings: [] });
+
+              if (attempt === 0) {
+                // step 1: one file is written
+                controller.enqueue({
+                  type: 'tool-call',
+                  toolCallId: 'file-1',
+                  toolName: 'write',
+                  input: '{"path":"src/a.ts"}',
+                });
+                finish(controller, true);
+              } else if (attempt === 1) {
+                // step 2: the connection breaks halfway through the next file
+                controller.enqueue({ type: 'tool-input-start', id: 'file-2', toolName: 'write' });
+                controller.enqueue({ type: 'tool-input-delta', id: 'file-2', delta: '{"path":"src/b' });
+                controller.error(new TypeError('terminated'));
+              } else if (attempt === 2) {
+                controller.enqueue({
+                  type: 'tool-call',
+                  toolCallId: 'file-2',
+                  toolName: 'write',
+                  input: '{"path":"src/b.ts"}',
+                });
+                finish(controller, true);
+              } else {
+                controller.enqueue({ type: 'text-start', id: 't' });
+                controller.enqueue({ type: 'text-delta', id: 't', delta: 'Both files are ready.' });
+                controller.enqueue({ type: 'text-end', id: 't' });
+                finish(controller);
+              }
+            },
+          }),
+        };
+      },
+    });
+
+    const onRetry = vi.fn();
+
+    const result = streamText({
+      model: withBusyRetries(model, { onRetry, holdUntilFinished: true, delaysMs: [1, 1] }),
+      prompt: 'Build it.',
+      tools: {
+        write: tool({
+          inputSchema: jsonSchema({ type: 'object', properties: { path: { type: 'string' } } }),
+          execute: writeFile,
+        }),
+      },
+      stopWhen: isStepCount(5),
+    });
+
+    const parts = await readAll(result);
+
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(calls).toBe(4);
+    expect(writeFile.mock.calls.map(([input]) => input.path)).toEqual(['src/a.ts', 'src/b.ts']);
+
+    // the retried step is the same request as the step that broke: step 1 is not started over
+    expect(model.doStreamCalls[2].prompt).toEqual(model.doStreamCalls[1].prompt);
+    expect(JSON.stringify(model.doStreamCalls[2].prompt)).toContain('src/a.ts');
+    expect(parts.some((part) => part.type === 'error')).toBe(false);
+    expect(parts.filter((part) => part.type === 'tool-call')).toHaveLength(2);
+
+    // the half-written file of the broken attempt never reached the chat
+    expect(parts.some((part) => part.type === 'tool-input-start')).toBe(false);
+  });
+
+  it('does not replay a reply that was already partly shown (it would repeat it), and reports the error', async () => {
+    let calls = 0;
+
+    const model = new MockLanguageModelV4({
+      doStream: async () => {
+        calls++;
+
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ type: 'text-start', id: 't' });
+              controller.enqueue({ type: 'text-delta', id: 't', delta: 'Here is the first half' });
+              controller.close();
+            },
+          }),
+        };
+      },
+    });
+
+    const onRetry = vi.fn();
+
+    const result = streamText({
+      model: withBusyRetries(model, { onRetry, delaysMs: [1, 1] }),
+      prompt: 'hi',
+    });
+
+    const parts = await readAll(result);
+
+    expect(calls).toBe(1);
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(parts.find((part) => part.type === 'error')).toMatchObject({ error: { name: 'StreamCutError' } });
+  });
 });

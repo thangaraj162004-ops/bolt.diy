@@ -150,11 +150,48 @@ function success(data: unknown) {
   };
 }
 
+/**
+ * A patch conflict: the file is re-read here and its current content and
+ * revision go back with the error, so the agent can retry the patch once with
+ * fresh content instead of stopping (Task 9G).
+ */
+class PatchConflictError extends Error {
+  constructor(
+    message: string,
+    readonly fresh: { path: string; content: string; revision: string },
+  ) {
+    super(message);
+    this.name = 'PatchConflictError';
+  }
+}
+
+function conflictFailure(error: PatchConflictError) {
+  const data = {
+    isError: true,
+    conflict: true,
+    error: `${error.message} The file's current content and revision are included: retry once with this revision as expectedRevision and oldText copied exactly from this content.`,
+    path: error.fresh.path,
+    revision: error.fresh.revision,
+    content: error.fresh.content,
+  };
+
+  return {
+    isError: true,
+    content: [{ type: 'text' as const, text: JSON.stringify(data) }],
+    structuredContent: data as Record<string, unknown>,
+  };
+}
+
 function failure(error: unknown) {
+  if (error instanceof PatchConflictError) {
+    return conflictFailure(error);
+  }
+
   const message =
     error && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
       ? error.message
       : String(error);
+
   return { isError: true, content: [{ type: 'text' as const, text: message.slice(0, 4000) }] };
 }
 
@@ -381,6 +418,14 @@ export async function createProjectMcpBridge() {
 
           const revisionToCheck = expectedRevision ?? fileRevisionsReadByModel.get(target.relative);
 
+          // re-read: the model gets the file as it is now, and its revision counts as read
+          const conflict = async (message: string) => {
+            const revision = await getFileRevision(content);
+            fileRevisionsReadByModel.set(target.relative, revision);
+
+            return new PatchConflictError(message, { path: target.relative, content, revision });
+          };
+
           if (expectedContent === undefined && revisionToCheck === undefined) {
             throw new Error('Read the file first, then supply its revision as expectedRevision.');
           }
@@ -389,19 +434,19 @@ export async function createProjectMcpBridge() {
             (revisionToCheck !== undefined && (await getFileRevision(content)) !== revisionToCheck) ||
             (expectedContent !== undefined && content !== expectedContent)
           ) {
-            throw new Error(
-              'Patch conflict: the file changed or expectedContent was copied incorrectly. Read the file again and use its revision as expectedRevision; do not repeat the stale patch.',
+            throw await conflict(
+              'Patch conflict: the file changed or expectedContent was copied incorrectly. Do not repeat the stale patch.',
             );
           }
 
           const first = content.indexOf(oldText);
 
           if (first < 0) {
-            throw new Error('Patch conflict: oldText was not found.');
+            throw await conflict('Patch conflict: oldText was not found.');
           }
 
           if (content.indexOf(oldText, first + oldText.length) >= 0) {
-            throw new Error('Patch conflict: oldText is ambiguous; it must match exactly once.');
+            throw await conflict('Patch conflict: oldText is ambiguous; it must match exactly once.');
           }
 
           const updated = content.slice(0, first) + newText + content.slice(first + oldText.length);

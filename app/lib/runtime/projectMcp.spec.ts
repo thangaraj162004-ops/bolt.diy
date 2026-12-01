@@ -395,7 +395,12 @@ describe('targeted project file edits', () => {
       newText: 'button: green',
     });
     expect(stale.isError).toBe(true);
-    expect(stale.content).toEqual([{ type: 'text', text: expect.stringContaining('Read the file again') }]);
+    expect(stale.content).toEqual([{ type: 'text', text: expect.stringContaining('Patch conflict') }]);
+    expect(saveFileContent).not.toHaveBeenCalled();
+  });
+
+  it('refuses a patch to a file that was never read, without any concurrency check', async () => {
+    await prepare();
 
     const unchecked = await bridge!.callTool('project_patch_file', {
       path: 'src/App.tsx',
@@ -403,7 +408,41 @@ describe('targeted project file edits', () => {
       newText: 'button: green',
     });
     expect(unchecked.isError).toBe(true);
+    expect(unchecked.content).toEqual([{ type: 'text', text: expect.stringContaining('Read the file first') }]);
     expect(saveFileContent).not.toHaveBeenCalled();
+  });
+
+  it('on a patch conflict, sends back the fresh content and revision, and the one retry with them works', async () => {
+    await prepare();
+
+    const read = await bridge!.callTool('project_read_file', { path: 'src/App.tsx' });
+    const changed = `${original}// user edit\n`;
+    readFile.mockResolvedValue(new TextEncoder().encode(changed));
+
+    const stale = await bridge!.callTool('project_patch_file', {
+      path: 'src/App.tsx',
+      expectedRevision: (read.structuredContent as { revision: string }).revision,
+      oldText: 'button: blue',
+      newText: 'button: green',
+    });
+
+    const conflict = stale.structuredContent as { conflict: boolean; path: string; content: string; revision: string };
+    expect(stale.isError).toBe(true);
+    expect(conflict).toMatchObject({ conflict: true, path: 'src/App.tsx', content: changed });
+    expect(conflict.revision).toMatch(/^[a-f0-9]{64}$/);
+    expect(saveFileContent).not.toHaveBeenCalled();
+
+    const retry = await bridge!.callTool('project_patch_file', {
+      path: 'src/App.tsx',
+      expectedRevision: conflict.revision,
+      oldText: 'button: blue',
+      newText: 'button: green',
+    });
+    expect(retry.isError).not.toBe(true);
+    expect(saveFileContent).toHaveBeenCalledExactlyOnceWith(
+      '/home/project/src/App.tsx',
+      'const styles = {\nbutton: green\n};\n// user edit\n',
+    );
   });
 
   it('rejects invalid patches and flattened source replacements before saving', async () => {

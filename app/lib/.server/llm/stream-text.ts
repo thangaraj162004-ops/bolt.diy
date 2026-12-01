@@ -1,5 +1,10 @@
 import { streamText as _streamText, type ModelMessage, type UIMessage } from 'ai';
-import { withAgentStreamDeadlines, withAgentToolCallRecovery, withoutRateLimitRetries } from './agent-stream';
+import {
+  withAgentStreamDeadlines,
+  withAgentToolCallRecovery,
+  withBusyRetries,
+  withoutRateLimitRetries,
+} from './agent-stream';
 import { MAX_TOKENS, PROVIDER_COMPLETION_LIMITS, isReasoningModel, type FileMap } from './constants';
 import { prepareModelMessages } from './model-messages';
 import { withDevelopmentCommentaryWorkstyle } from './prompt-workstyle';
@@ -33,6 +38,9 @@ export interface StreamingOptions extends DerivedStreamOptions {
   messages: ModelMessage[];
   system?: string;
   onToolCallRetry?: () => void;
+
+  /** The provider was busy (503) or the stream was cut: about to wait and retry the same step. */
+  onBusyRetry?: (event: { provider: string; attempt: number; delayMs: number }) => void;
   supabaseConnection?: {
     isConnected: boolean;
     hasSelectedProject: boolean;
@@ -369,6 +377,7 @@ export async function streamText(props: {
     messages: _messages,
     system: additionalSystemInstructions,
     onToolCallRetry,
+    onBusyRetry,
     ...forwardedOptions
   } = filteredOptions as StreamingOptions & Record<string, unknown>;
 
@@ -395,8 +404,18 @@ export async function streamText(props: {
       providerSettings,
     }),
   );
+
+  const agentStep = forwardedOptions.streamRetries !== undefined;
+  const deadlineModel = agentStep ? withAgentStreamDeadlines(selectedModel) : selectedModel;
+
+  // Google 503 or a stream cut: wait 5 s and 15 s and ask the same step again ("Google was busy, retrying...")
   const boundedModel =
-    forwardedOptions.streamRetries !== undefined ? withAgentStreamDeadlines(selectedModel) : selectedModel;
+    typeof onBusyRetry === 'function'
+      ? withBusyRetries(deadlineModel, {
+          onRetry: (attempt, delayMs) => onBusyRetry({ provider: provider.name, attempt, delayMs }),
+          holdUntilFinished: agentStep,
+        })
+      : deadlineModel;
   const streamParams = {
     model: onToolCallRetry ? withAgentToolCallRecovery(boundedModel, onToolCallRetry) : boundedModel,
     system: [chatMode === 'build' ? systemPrompt : discussPrompt(), additionalSystemInstructions]
