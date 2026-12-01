@@ -226,6 +226,14 @@ export function PublishDialog({
                 >
                   <p className="font-semibold text-ca-elements-textPrimary">{error.title}</p>
                   <p className="mt-1 break-words text-ca-elements-textSecondary">{error.message}</p>
+                  {error.code && (
+                    <p
+                      className="mt-1 font-mono text-xs text-ca-elements-textTertiary"
+                      data-testid="publish-error-code"
+                    >
+                      {error.code}
+                    </p>
+                  )}
                   {error.action === 'sign-in' && (
                     <button type="button" className={`${primaryButton} mt-3 w-full`} onClick={onSignIn}>
                       Sign in

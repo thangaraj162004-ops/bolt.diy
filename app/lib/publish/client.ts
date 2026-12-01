@@ -43,6 +43,8 @@ export class PublishError extends Error {
   }
 }
 
+const SAFE_CODE = /^[a-z0-9_]{1,40}$/;
+
 async function call<T>(method: 'GET' | 'POST' | 'DELETE', body?: unknown, fetchFn: typeof fetch = fetch): Promise<T> {
   const token = await getAccessToken();
 
@@ -74,10 +76,17 @@ async function call<T>(method: 'GET' | 'POST' | 'DELETE', body?: unknown, fetchF
   }
 
   if (!response.ok || json.error === true) {
-    const code = typeof json.code === 'string' ? json.code : response.status === 413 ? 'too_large' : 'server_error';
+    // only a plain code from our server; anything else (an HTML error page, a proxy error) is "unexpected_response"
+    const code =
+      typeof json.code === 'string' && SAFE_CODE.test(json.code)
+        ? json.code
+        : response.status === 413
+          ? 'too_large'
+          : 'unexpected_response';
+
     const message = typeof json.message === 'string' ? json.message : 'Something went wrong.';
 
-    throw new PublishError(code, message, json);
+    throw new PublishError(code, message, { ...json, httpStatus: response.status });
   }
 
   return json as T;
@@ -118,6 +127,17 @@ export interface FriendlyError {
 
   /** The button to show with it, if any. */
   action?: 'sign-in' | 'buy';
+
+  /** A short safe code to tell causes apart, for example "Error: deploy_failed (502)". Never a secret. */
+  code?: string;
+}
+
+/** "Error: deploy_failed (502)": the error's code and HTTP status only. */
+export function errorCodeLabel(error: unknown): string {
+  const code = error instanceof PublishError && SAFE_CODE.test(error.code) ? error.code : 'unknown';
+  const status = error instanceof PublishError ? error.details.httpStatus : undefined;
+
+  return `Error: ${code}${typeof status === 'number' ? ` (${status})` : ''}`;
 }
 
 /** A plain-language error for the dialog. `siteBytes` and `fileCount` are what the browser tried to send. */
@@ -125,6 +145,10 @@ export function friendlyPublishError(
   error: unknown,
   context: { siteBytes?: number; fileCount?: number; now?: number } = {},
 ): FriendlyError {
+  return { ...plainWords(error, context), code: errorCodeLabel(error) };
+}
+
+function plainWords(error: unknown, context: { siteBytes?: number; fileCount?: number; now?: number }): FriendlyError {
   const code = error instanceof PublishError ? error.code : 'unknown';
   const details = error instanceof PublishError ? error.details : {};
   const siteBytes = typeof details.siteBytes === 'number' ? details.siteBytes : context.siteBytes;

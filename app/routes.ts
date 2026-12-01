@@ -23,6 +23,7 @@ export default [
   { file: 'routes/api.payments.create-order.ts', path: '/api/payments/create-order' },
   { file: 'routes/api.payments.verify.ts', path: '/api/payments/verify' },
   { file: 'routes/api.payments.webhook.ts', path: '/api/payments/webhook' },
+  { file: 'routes/api.publish.ts', path: '/api/publish' },
   { file: 'routes/api.check-env-key.ts', path: '/api/check-env-key' },
   { file: 'routes/api.configured-providers.ts', path: '/api/configured-providers' },
   { file: 'routes/api.enhancer.ts', path: '/api/enhancer' },

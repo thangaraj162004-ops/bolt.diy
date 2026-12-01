@@ -180,6 +180,7 @@ describe('publishing from the browser (Task 10E)', () => {
     expect(friendlyPublishError(failure)).toEqual({
       title: 'The build failed',
       message: 'src/App.tsx:3:7: ERROR: Expected ";" but found "x"',
+      code: 'Error: build_failed',
     });
     expect(calls).toHaveLength(0);
     expect(firstErrorLine('Build failed: Could not resolve "react-dom"\n')).toBe('Could not resolve "react-dom"');
@@ -266,5 +267,31 @@ describe('publishing from the browser (Task 10E)', () => {
 
     expect(calls[0]).toMatchObject({ method: 'DELETE', body: { slug: 'abcd1234' } });
     expect(removed.status).toBe('removed');
+  });
+});
+
+describe('a short safe error code (Task 10E-fix)', () => {
+  it('shows the server code and HTTP status, and never anything from a non-JSON page', async () => {
+    const server = fakeFetch(() => ({ status: 502, json: { error: true, code: 'deploy_failed', message: 'x' } }));
+    const failure = await listMySites(server.fetchFn).catch((error) => error);
+    expect(friendlyPublishError(failure).code).toBe('Error: deploy_failed (502)');
+
+    // the live bug: an HTML router error page instead of the route's JSON
+    const html = (async () =>
+      new Response('<html>Unexpected Server Error secret-looking-text</html>', {
+        status: 405,
+      })) as unknown as typeof fetch;
+
+    const page = await listMySites(html).catch((error) => error);
+    expect(friendlyPublishError(page)).toMatchObject({
+      title: 'Something went wrong',
+      code: 'Error: unexpected_response (405)',
+    });
+
+    // a code that is not a plain word is not shown as is
+    const odd = fakeFetch(() => ({ status: 500, json: { error: true, code: 'Bearer abc.def', message: 'x' } }));
+    expect(friendlyPublishError(await listMySites(odd.fetchFn).catch((error) => error)).code).toBe(
+      'Error: unexpected_response (500)',
+    );
   });
 });

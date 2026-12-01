@@ -97,7 +97,8 @@ export function MySitesPage({ open, onClose, onSignIn, onBuy, fetchFn, now }: My
       );
       toast.success('Site unpublished');
     } catch (unpublishError) {
-      toast.error(friendlyPublishError(unpublishError).message);
+      const friendly = friendlyPublishError(unpublishError);
+      toast.error(`${friendly.message} ${friendly.code ?? ''}`.trim());
     } finally {
       setBusySlug(undefined);
     }
@@ -140,6 +141,11 @@ export function MySitesPage({ open, onClose, onSignIn, onBuy, fetchFn, now }: My
             >
               <p className="font-semibold">{error.title}</p>
               <p className="mt-1 text-ca-elements-textSecondary">{error.message}</p>
+              {error.code && (
+                <p className="mt-1 font-mono text-xs text-ca-elements-textTertiary" data-testid="publish-error-code">
+                  {error.code}
+                </p>
+              )}
               <button
                 type="button"
                 className="mt-3 flex min-h-11 w-full items-center justify-center rounded-xl bg-accent-700 px-4 text-base font-medium text-white"

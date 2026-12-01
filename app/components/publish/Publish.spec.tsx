@@ -167,6 +167,7 @@ describe('Publish dialog (Task 10E)', () => {
     renderDialog(fetchFn);
 
     expect((await screen.findByTestId('publish-error')).textContent).toContain('Publishing is not set up yet.');
+    expect(screen.getByTestId('publish-error-code').textContent).toBe('Error: publish_unavailable (503)');
   });
 });
 
