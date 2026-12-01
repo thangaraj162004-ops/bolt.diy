@@ -18,8 +18,18 @@ export function PublishMounts() {
   const title = useStore(description);
   const auth = useStore(authState);
 
-  // the online project's id when it is saved online, so another device finds the same site
-  const projectId = currentChatId ? (getLink(currentChatId)?.cloudId ?? currentChatId) : undefined;
+  /*
+   * Every id this project has: its online id (once saved online; sent to the
+   * server so another device finds the site) and its browser chat id (the id a
+   * site published before the first online save was remembered under).
+   */
+  const cloudId = currentChatId ? getLink(currentChatId)?.cloudId : undefined;
+
+  const projectIds = [cloudId, currentChatId].filter(
+    (id, index, all): id is string => Boolean(id) && all.indexOf(id) === index,
+  );
+
+  const projectId = projectIds[0];
 
   const signIn = () => {
     publishDialogOpen.set(false);
@@ -39,6 +49,7 @@ export function PublishMounts() {
         open={publishOpen}
         onClose={() => publishDialogOpen.set(false)}
         projectId={projectId}
+        projectIds={projectIds}
         defaultTitle={title}
         plan={auth.plan}
         getRuntime={() => webcontainer}

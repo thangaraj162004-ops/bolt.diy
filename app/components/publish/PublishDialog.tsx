@@ -22,6 +22,9 @@ export interface PublishDialogProps {
 
   /** The project's id (its online id when it is saved online); sent with the site. */
   projectId?: string;
+
+  /** Every id the project has (online id and browser chat id); a remembered site is found by any of them. */
+  projectIds?: string[];
   defaultTitle?: string;
 
   /** The active plan id ('pro', 'ultra'), for the "x of y sites" line. */
@@ -59,6 +62,7 @@ export function PublishDialog({
   open,
   onClose,
   projectId,
+  projectIds,
   defaultTitle,
   plan,
   getRuntime,
@@ -70,6 +74,9 @@ export function PublishDialog({
   const [sites, setSites] = useState<SitesList | undefined>();
   const [listError, setListError] = useState<FriendlyError | undefined>();
   const [status, setStatus] = useState<Status>({ kind: 'idle' });
+
+  // no remembered site but the user has sites: update one of them (its slug) or publish a 'new' one
+  const [choice, setChoice] = useState<string | undefined>();
   const working = status.kind === 'working';
   const workingRef = useRef(false);
 
@@ -86,6 +93,7 @@ export function PublishDialog({
     setStatus({ kind: 'idle' });
     setSites(undefined);
     setListError(undefined);
+    setChoice(undefined);
 
     listMySites(fetchFn)
       .then((list) => current && setSites(list))
@@ -96,8 +104,14 @@ export function PublishDialog({
     };
   }, [open]);
 
-  const slug = projectId ? siteForProject(projectId, sites?.sites) : undefined;
+  const ids = projectIds?.length ? projectIds : projectId ? [projectId] : [];
+  const remembered = ids.length ? siteForProject(ids, sites?.sites) : undefined;
+  const liveSites = sites?.sites.filter((site) => site.status === 'live') ?? [];
+  const slug = remembered ?? (choice && choice !== 'new' ? choice : undefined);
   const isUpdate = Boolean(slug);
+
+  // the short choice: only once the list is known, before anything else happened
+  const needsChoice = !remembered && choice === undefined && liveSites.length > 0 && status.kind === 'idle';
   const existing = sites?.sites.find((site) => site.slug === slug);
 
   const publish = async () => {
@@ -110,6 +124,7 @@ export function PublishDialog({
         runtime,
         title: title.trim() || 'My site',
         projectId,
+        projectIds: ids,
         slug,
         fetchFn,
         onStep: (step) => setStatus({ kind: 'working', step }),
@@ -247,21 +262,70 @@ export function PublishDialog({
                 </div>
               )}
 
-              <button
-                type="button"
-                data-testid="publish-submit"
-                className={`${primaryButton} mt-4 w-full`}
-                disabled={working || error?.action !== undefined}
-                onClick={() => void publish()}
-              >
-                {working
-                  ? STEP_TEXT[status.step]
-                  : status.kind === 'error'
-                    ? 'Try again'
-                    : isUpdate
-                      ? 'Update site'
-                      : 'Publish'}
-              </button>
+              {needsChoice ? (
+                <div className="mt-4" data-testid="publish-choice">
+                  <p className="text-sm text-ca-elements-textSecondary">
+                    Update one of your sites with this project, or publish it as a new site.
+                  </p>
+                  <p className="mt-3 text-sm font-medium">Update an existing site</p>
+                  <ul className="mt-1 space-y-2">
+                    {liveSites.map((site) => (
+                      <li key={site.slug}>
+                        <button
+                          type="button"
+                          data-testid="publish-choice-site"
+                          onClick={() => setChoice(site.slug)}
+                          className={`${secondaryButton} w-full flex-col !items-start !gap-0 py-2 text-left`}
+                        >
+                          <span className="w-full truncate">{site.title}</span>
+                          <span
+                            className="w-full break-all text-sm font-normal text-ca-elements-textSecondary"
+                            style={PLAIN_LETTERS}
+                          >
+                            {site.link.replace(/^https:\/\//, '')}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <button
+                    type="button"
+                    data-testid="publish-choice-new"
+                    className={`${primaryButton} mt-3 w-full`}
+                    onClick={() => setChoice('new')}
+                  >
+                    Publish as a new site
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    data-testid="publish-submit"
+                    className={`${primaryButton} mt-4 w-full`}
+                    disabled={working || error?.action !== undefined}
+                    onClick={() => void publish()}
+                  >
+                    {working
+                      ? STEP_TEXT[status.step]
+                      : status.kind === 'error'
+                        ? 'Try again'
+                        : isUpdate
+                          ? 'Update site'
+                          : 'Publish'}
+                  </button>
+                  {choice !== undefined && !remembered && !working && (
+                    <button
+                      type="button"
+                      data-testid="publish-choice-again"
+                      className={`${secondaryButton} mt-2 w-full`}
+                      onClick={() => setChoice(undefined)}
+                    >
+                      Choose another site
+                    </button>
+                  )}
+                </>
+              )}
             </>
           )}
         </RadixDialog.Content>

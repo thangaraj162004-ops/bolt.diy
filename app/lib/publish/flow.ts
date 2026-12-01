@@ -22,11 +22,14 @@ export async function publishProject(options: {
   runtime: BuildRuntime;
   title: string;
   projectId?: string;
+
+  /** Every id of the project, to remember the site under (defaults to projectId). */
+  projectIds?: string[];
   slug?: string;
   onStep: (step: PublishStep) => void;
   fetchFn?: typeof fetch;
 }): Promise<PublishOutcome> {
-  const { runtime, title, projectId, slug, onStep, fetchFn } = options;
+  const { runtime, title, projectId, projectIds, slug, onStep, fetchFn } = options;
 
   onStep('building');
   await runBuild(runtime);
@@ -56,8 +59,10 @@ export async function publishProject(options: {
   try {
     const result = await publishFiles({ title, projectId, slug, files: collected.files }, fetchFn);
 
-    if (projectId) {
-      rememberSite(projectId, result.site.slug);
+    const rememberAs = projectIds?.length ? projectIds : projectId ? [projectId] : [];
+
+    if (rememberAs.length) {
+      rememberSite(rememberAs, result.site.slug);
     }
 
     return { ...result, skipped: collected.skipped };

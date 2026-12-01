@@ -254,9 +254,13 @@ function writeLinks(links: Record<string, string>) {
   }
 }
 
-/** Remembers in this browser that `projectId` is published as `slug`. */
-export function rememberSite(projectId: string, slug: string) {
-  writeLinks({ ...readLinks(), [projectId]: slug });
+/**
+ * Remembers in this browser that the project is published as `slug`, under
+ * every id it has (its browser chat id and, once saved online, its online id).
+ */
+export function rememberSite(projectIds: string | string[], slug: string) {
+  const ids = (Array.isArray(projectIds) ? projectIds : [projectIds]).filter(Boolean);
+  writeLinks({ ...readLinks(), ...Object.fromEntries(ids.map((id) => [id, slug])) });
 }
 
 /** Forgets a site (after Unpublish). */
@@ -265,18 +269,35 @@ export function forgetSite(slug: string) {
 }
 
 /**
- * The live site of a project. The server's list wins: it is saved online with
- * the project id, so it is also known on another phone or computer.
+ * The live site of a project, looked up by every id the project has: a project
+ * gets its online id only when it is first saved online, so a site published
+ * before that is stored under the browser chat id (Task 10E-fix4). The server's
+ * list wins: it is saved online, so it is also known on another device.
  */
-export function siteForProject(projectId: string, sites: PublishedSite[] | undefined): string | undefined {
-  const online = sites?.find((site) => site.projectId === projectId && site.status === 'live');
+export function siteForProject(
+  projectIds: string | string[] | undefined,
+  sites: PublishedSite[] | undefined,
+): string | undefined {
+  const ids = (Array.isArray(projectIds) ? projectIds : [projectIds]).filter((id): id is string => Boolean(id));
+
+  const online = sites?.find(
+    (site) => site.projectId !== null && ids.includes(site.projectId) && site.status === 'live',
+  );
 
   if (online) {
     return online.slug;
   }
 
-  const local = readLinks()[projectId];
+  const links = readLinks();
 
-  // a site the server lists as removed is not used again
-  return local && !sites?.some((site) => site.slug === local && site.status !== 'live') ? local : undefined;
+  for (const id of ids) {
+    const local = links[id];
+
+    // a site the server lists as removed (or not at all, once the list has loaded) is not used again
+    if (local && (!sites || sites.some((site) => site.slug === local && site.status === 'live'))) {
+      return local;
+    }
+  }
+
+  return undefined;
 }

@@ -243,3 +243,161 @@ describe('My sites page (Task 10E)', () => {
     expect((await screen.findByTestId('my-sites-empty')).textContent).toContain('No sites yet');
   });
 });
+
+describe('the same project is recognised again (Task 10E-fix4)', () => {
+  it('publish, reload (the project now also has its online id), open again: "Update site" with the same slug', async () => {
+    let published: PublishedSite | undefined;
+
+    const first = fakeFetch({
+      GET: () => ({
+        status: 200,
+        json: { ok: true, sites: published ? [published] : [], used: published ? 1 : 0, limit: 20 },
+      }),
+      POST: () => {
+        // the server saves the id the browser sent: the chat id (the project was not saved online yet)
+        published = site({
+          slug: '52p9ea9l01',
+          projectId: 'chat-1',
+          link: 'https://s-52p9ea9l01.crp831035.workers.dev',
+        });
+        return { status: 200, json: { ok: true, updated: false, site: published } };
+      },
+    });
+
+    const { unmount } = render(
+      <PublishDialog
+        open
+        onClose={vi.fn()}
+        projectId="chat-1"
+        projectIds={['chat-1']}
+        defaultTitle="Silver shop"
+        plan="ultra"
+        getRuntime={async () => runtime}
+        onSignIn={vi.fn()}
+        onBuy={vi.fn()}
+        fetchFn={first.fetchFn}
+      />,
+    );
+
+    await screen.findByText('0 of 20 sites used · Ultra plan');
+    fireEvent.click(screen.getByTestId('publish-submit'));
+    await screen.findByTestId('publish-live');
+    unmount();
+
+    // "reload": the project was saved online meanwhile, so its first id is now the online id
+    for (const keepBrowserMemory of [true, false]) {
+      if (!keepBrowserMemory) {
+        localStorage.clear();
+      }
+
+      const again = fakeFetch({
+        GET: () => ({ status: 200, json: { ok: true, sites: [published], used: 1, limit: 20 } }),
+        POST: () => ({ status: 200, json: { ok: true, updated: true, site: published } }),
+      });
+
+      const view = render(
+        <PublishDialog
+          open
+          onClose={vi.fn()}
+          projectId="cloud-7f3a"
+          projectIds={['cloud-7f3a', 'chat-1']}
+          defaultTitle="Silver shop"
+          plan="ultra"
+          getRuntime={async () => runtime}
+          onSignIn={vi.fn()}
+          onBuy={vi.fn()}
+          fetchFn={again.fetchFn}
+        />,
+      );
+
+      await waitFor(() => expect(screen.getByTestId('publish-submit').textContent).toBe('Update site'));
+      expect(screen.queryByTestId('publish-choice')).toBeNull();
+      expect(screen.getByTestId('publish-current-link').textContent).toContain('s-52p9ea9l01');
+
+      fireEvent.click(screen.getByTestId('publish-submit'));
+      await screen.findByText('Updated! Your site is live.');
+
+      // the same slug, and the online id from now on
+      expect(again.calls.find((call) => call.method === 'POST')?.body).toMatchObject({
+        slug: '52p9ea9l01',
+        projectId: 'cloud-7f3a',
+      });
+      expect(JSON.parse(localStorage.getItem('ca_published_sites')!)).toMatchObject({
+        'cloud-7f3a': '52p9ea9l01',
+        'chat-1': '52p9ea9l01',
+      });
+
+      view.unmount();
+    }
+  });
+
+  const twoSites = () =>
+    fakeFetch({
+      GET: () => ({
+        status: 200,
+        json: {
+          ok: true,
+          used: 2,
+          limit: 20,
+          sites: [
+            site({
+              slug: 'aaaa1111',
+              title: 'Shop',
+              projectId: 'other-1',
+              link: 'https://s-aaaa1111.crp831035.workers.dev',
+            }),
+            site({
+              slug: 'bbbb2222',
+              title: 'Blog',
+              projectId: 'other-2',
+              link: 'https://s-bbbb2222.crp831035.workers.dev',
+            }),
+          ],
+        },
+      }),
+      POST: (body) => ({
+        status: 200,
+        json: { ok: true, updated: Boolean(body.slug), site: site({ slug: body.slug ?? 'new99999' }) },
+      }),
+    });
+
+  it('no remembered site but other sites: a short choice; "Update an existing site" sends that slug', async () => {
+    const { fetchFn, calls } = twoSites();
+
+    renderDialog(fetchFn, { projectId: 'chat-9', projectIds: ['chat-9'] });
+
+    const choice = await screen.findByTestId('publish-choice');
+    expect(screen.queryByTestId('publish-submit')).toBeNull();
+    expect(choice.textContent).toContain('Update an existing site');
+
+    const options = within(choice).getAllByTestId('publish-choice-site');
+    expect(options.map((option) => option.textContent)).toEqual([
+      'Shops-aaaa1111.crp831035.workers.dev',
+      'Blogs-bbbb2222.crp831035.workers.dev',
+    ]);
+    options.forEach((option) => expect(option.className).toContain('min-h-11'));
+    expect(within(choice).getByTestId('publish-choice-new').className).toContain('min-h-11');
+
+    fireEvent.click(options[1]);
+
+    expect(screen.getByTestId('publish-submit').textContent).toBe('Update site');
+    fireEvent.click(screen.getByTestId('publish-submit'));
+    await screen.findByText('Updated! Your site is live.');
+
+    expect(calls.find((call) => call.method === 'POST')?.body.slug).toBe('bbbb2222');
+    expect(JSON.parse(localStorage.getItem('ca_published_sites')!)).toMatchObject({ 'chat-9': 'bbbb2222' });
+  });
+
+  it('"Publish as a new site" publishes without a slug', async () => {
+    const { fetchFn, calls } = twoSites();
+
+    renderDialog(fetchFn, { projectId: 'chat-9', projectIds: ['chat-9'] });
+
+    fireEvent.click(await screen.findByTestId('publish-choice-new'));
+    expect(screen.getByTestId('publish-submit').textContent).toBe('Publish');
+
+    fireEvent.click(screen.getByTestId('publish-submit'));
+    await screen.findByTestId('publish-live');
+    expect(calls.find((call) => call.method === 'POST')?.body.slug).toBeUndefined();
+  });
+});
