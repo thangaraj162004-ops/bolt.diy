@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import { UserAvatar, displayName } from '~/components/ui/UserAvatar';
 import { formatPlanDate } from '~/lib/payments/checkout';
 import { planName } from '~/lib/payments/packs';
-import { openSettings, projectsPageOpen } from '~/lib/stores/layout';
+import { mySitesPageOpen, openSettings, projectsPageOpen } from '~/lib/stores/layout';
 import { profileStore } from '~/lib/stores/profile';
 import { themeStore, toggleTheme } from '~/lib/stores/theme';
 import { authDialog, authState, buyCreditsDialog, signOut } from '~/lib/supabase/auth';
@@ -147,6 +147,12 @@ export function AccountPopupMenu({
             <span className="i-ph:folder-simple text-lg" aria-hidden="true" />
             Projects
           </DropdownMenu.Item>
+          {signedIn && (
+            <DropdownMenu.Item className={rowClass} data-row="my-sites" onSelect={() => mySitesPageOpen.set(true)}>
+              <span className="i-ph:globe-simple text-lg" aria-hidden="true" />
+              My sites
+            </DropdownMenu.Item>
+          )}
           {signedIn && client && (
             <DropdownMenu.Item className={rowClass} data-row="signout" onSelect={() => void signOut(client)}>
               <span className="i-ph:sign-out text-lg" aria-hidden="true" />

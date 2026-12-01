@@ -66,6 +66,7 @@ describe('wide-touch account menu (Task 11G)', () => {
       'settings',
       'appearance',
       'projects',
+      'my-sites',
       'signout',
     ]);
     rows.forEach((row) => expect(row.className).toContain('min-h-11'));

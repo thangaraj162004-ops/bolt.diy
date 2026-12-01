@@ -63,6 +63,8 @@ const DOM_TESTS = [
   'app/routes/open-source.spec.tsx',
   'app/lib/hooks/useMessageParser.spec.ts',
   'app/lib/persistence/useChatHistory.spec.tsx',
+  'app/components/publish/Publish.spec.tsx',
+  'app/lib/publish/publish-client.spec.ts',
 
   // Browser storage / globals
   'app/lib/api/cookies.spec.ts',

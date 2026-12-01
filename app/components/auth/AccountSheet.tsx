@@ -14,6 +14,7 @@ interface AccountSheetProps {
   onSettings: () => void;
   onChatHistory: () => void;
   onProjects: () => void;
+  onMySites: () => void;
   onSignOut: () => void;
 }
 
@@ -52,6 +53,7 @@ export function AccountSheet({
   onSettings,
   onChatHistory,
   onProjects,
+  onMySites,
   onSignOut,
 }: AccountSheetProps) {
   // touch layout: Back closes the sheet first
@@ -121,6 +123,11 @@ export function AccountSheet({
           <ActionRow row="projects" icon="i-ph:folder-simple" onClick={then(onProjects)}>
             Projects
           </ActionRow>
+          {user && (
+            <ActionRow row="my-sites" icon="i-ph:globe-simple" onClick={then(onMySites)}>
+              My sites
+            </ActionRow>
+          )}
           {user && (
             <ActionRow row="signout" icon="i-ph:sign-out" onClick={then(onSignOut)}>
               Sign out

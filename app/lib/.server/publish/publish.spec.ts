@@ -477,7 +477,9 @@ describe('POST /api/publish', () => {
     const response = await publishSite(request('POST', site()), limited.deps);
 
     expect(response.status).toBe(429);
-    expect(await response.json()).toMatchObject({ code: 'rate_limited' });
+
+    // one hour after the oldest try in the window
+    expect(await response.json()).toMatchObject({ code: 'rate_limited', retryAt: '2026-12-01T12:50:00.000Z' });
 
     // older than an hour: does not count
     const old = recent.map((event) => ({ ...event, created_at: '2026-12-01T10:00:00Z' }));

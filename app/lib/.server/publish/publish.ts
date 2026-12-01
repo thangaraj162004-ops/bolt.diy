@@ -424,7 +424,20 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
     );
 
     if (recent >= MAX_PUBLISHES_PER_HOUR) {
-      return publishError('rate_limited');
+      // the oldest try in the window: one hour after it, a try is free again
+      const { data: oldest } = await admin
+        .from('publish_events')
+        .select('created_at')
+        .eq('user_id', user.id)
+        .gte('created_at', hourAgo)
+        .order('created_at', { ascending: true })
+        .limit(1)
+        .maybeSingle();
+
+      const oldestAt = Date.parse((oldest as { created_at?: string } | null)?.created_at ?? '');
+      const retryAt = new Date((Number.isNaN(oldestAt) ? now.getTime() : oldestAt) + 60 * 60 * 1000);
+
+      return publishError('rate_limited', { retryAt: retryAt.toISOString() });
     }
 
     const { value, tooLarge } = await readJson(request, MAX_BODY_BYTES);

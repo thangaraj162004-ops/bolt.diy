@@ -139,3 +139,28 @@ body, checking it and hashing the files does: roughly **10 ms per MB** of site.
   refused as `deploy_failed`.
 - Tests use a fake Cloudflare and a fake Supabase. Try one real publish before
   showing the button to users.
+
+## The Publish button (Task 10E)
+
+- **Deploy menu > Publish** opens the Publish dialog: a bottom sheet on phones,
+  a centered dialog on wider screens. It shows the site title (editable),
+  "x of y sites used" and the plan.
+- **Publish** runs the project's `npm run build` in the browser preview. It then
+  reads `dist/` plus the files in `public/` that `dist/` does not have, and
+  sends them as base64 to `POST /api/publish`. Files of a type that cannot be
+  published (for example `.mp4`) are left out and listed. A site over 10 MB is
+  refused before uploading.
+- The dialog shows "Building...", then "Uploading...", then "Live!" with the
+  link and Copy, Open and Share buttons. Share appears only where the browser
+  supports it, usually on phones.
+- The site is remembered with the project. In this browser it is kept in the
+  localStorage key `ca_published_sites`. Online it is the `project_id` on the
+  site's row, which is the project's online id once the project is saved
+  online, so another device finds it too. Next time the button says
+  **Update site** and sends the slug.
+- **My sites** is in the account sheet (phone), the account menu (wide touch
+  screens) and the Deploy menu (desktop). It lists your sites, and each live
+  site's "..." menu has Open, Copy link and Unpublish (Unpublish asks first).
+- Code: `app/lib/publish/client.ts` (calls and plain-language errors),
+  `app/lib/publish/collect.ts` (build and read files), `app/lib/publish/flow.ts`,
+  `app/components/publish/`.

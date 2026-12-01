@@ -10,6 +10,7 @@ import { GitLabDeploymentDialog } from '~/components/deploy/GitLabDeploymentDial
 import { useNetlifyDeploy } from '~/components/deploy/NetlifyDeploy.client';
 import { useVercelDeploy } from '~/components/deploy/VercelDeploy.client';
 import { isGitLabConnected } from '~/lib/stores/gitlabConnection';
+import { mySitesPageOpen, publishDialogOpen } from '~/lib/stores/layout';
 import { netlifyConnection } from '~/lib/stores/netlify';
 import { streamingState } from '~/lib/stores/streaming';
 import { vercelConnection } from '~/lib/stores/vercel';
@@ -129,8 +130,9 @@ export const DeployButton = ({
     <>
       <div className="flex border border-ca-elements-borderColor rounded-md overflow-hidden text-sm">
         <DropdownMenu.Root>
+          {/* the menu opens without a running preview: Publish builds the project itself */}
           <DropdownMenu.Trigger
-            disabled={isDeploying || !activePreview || isStreaming}
+            disabled={isDeploying || isStreaming}
             aria-label={isDeploying ? `Deploying to ${deployingTo}` : 'Deploy'}
             className="rounded-md items-center justify-center [&:is(:disabled,.disabled)]:cursor-not-allowed [&:is(:disabled,.disabled)]:opacity-60 px-3 py-1.5 touch:px-2 touch:min-h-11 touch:min-w-11 text-xs bg-accent-500 text-white hover:text-ca-elements-item-contentAccent [&:not(:disabled,.disabled)]:hover:bg-ca-elements-button-primary-backgroundHover outline-accent-500 flex gap-1.7"
           >
@@ -151,6 +153,24 @@ export const DeployButton = ({
             sideOffset={5}
             align="end"
           >
+            <DropdownMenu.Item
+              data-testid="deploy-publish"
+              className="cursor-pointer flex items-center w-full px-4 py-2 touch:min-h-11 text-sm text-ca-elements-textPrimary hover:bg-ca-elements-item-backgroundActive gap-2 rounded-md outline-none"
+              disabled={isDeploying}
+              onSelect={() => publishDialogOpen.set(true)}
+            >
+              <span className="i-ph:globe-simple text-lg w-5 text-accent-500" aria-hidden="true" />
+              <span className="mx-auto font-medium">Publish</span>
+            </DropdownMenu.Item>
+            <DropdownMenu.Item
+              data-testid="deploy-my-sites"
+              className="cursor-pointer flex items-center w-full px-4 py-2 touch:min-h-11 text-sm text-ca-elements-textPrimary hover:bg-ca-elements-item-backgroundActive gap-2 rounded-md outline-none"
+              onSelect={() => mySitesPageOpen.set(true)}
+            >
+              <span className="i-ph:list-bullets text-lg w-5 text-ca-elements-textSecondary" aria-hidden="true" />
+              <span className="mx-auto">My sites</span>
+            </DropdownMenu.Item>
+            <DropdownMenu.Separator className="my-1 h-px bg-ca-elements-borderColor" />
             <DropdownMenu.Item
               className={classNames(
                 'cursor-pointer flex items-center w-full px-4 py-2 text-sm text-ca-elements-textPrimary hover:bg-ca-elements-item-backgroundActive gap-2 rounded-md group relative',

@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import { AccountPopupMenu } from './AccountPopupMenu.client';
 import { AccountSheet } from './AccountSheet';
 import { AuthDialog } from './AuthDialog';
@@ -11,7 +11,7 @@ import { useTouchWide } from '~/lib/hooks/useTouchWide';
 import { formatPlanDate } from '~/lib/payments/checkout';
 import { planName } from '~/lib/payments/packs';
 import { startProjectSync } from '~/lib/projects/sync';
-import { openSettings, projectsPageOpen, sidebarOpen } from '~/lib/stores/layout';
+import { mySitesPageOpen, openSettings, projectsPageOpen, publishDialogOpen, sidebarOpen } from '~/lib/stores/layout';
 import { profileStore } from '~/lib/stores/profile';
 import { authDialog, authState, buyCreditsDialog, outOfCreditsDialog, signOut, startAuth } from '~/lib/supabase/auth';
 import { supabase as defaultClient } from '~/lib/supabase/client';
@@ -38,11 +38,40 @@ function creditsLabel(balance: number | null) {
   return balance === null ? '… credits' : `${balance} ${balance === 1 ? 'credit' : 'credits'}`;
 }
 
+// the Publish dialog and "My sites" page: loaded the first time one of them opens
+const PublishMounts = lazy(() =>
+  import('~/components/publish/PublishMounts').then((m) => ({ default: m.PublishMounts })),
+);
+
+/** The header account area, plus the Publish dialog and the "My sites" page (mounted once here). */
+export function AccountMenu(props: AccountMenuProps) {
+  const publishOpen = useStore(publishDialogOpen);
+  const sitesOpen = useStore(mySitesPageOpen);
+  const [publishUsed, setPublishUsed] = useState(false);
+
+  useEffect(() => {
+    if (publishOpen || sitesOpen) {
+      setPublishUsed(true);
+    }
+  }, [publishOpen, sitesOpen]);
+
+  return (
+    <>
+      <AccountArea {...props} />
+      {(publishUsed || publishOpen || sitesOpen) && (
+        <Suspense fallback={null}>
+          <PublishMounts />
+        </Suspense>
+      )}
+    </>
+  );
+}
+
 /**
  * Header account area: "Log in" when logged out; the credit balance and
  * "Log out" when logged in. Renders nothing when Supabase is not configured.
  */
-export function AccountMenu({ client = defaultClient }: AccountMenuProps) {
+function AccountArea({ client = defaultClient }: AccountMenuProps) {
   const state = useStore(authState);
   const loginDialog = useStore(authDialog);
   const outOfCredits = useStore(outOfCreditsDialog);
@@ -68,6 +97,7 @@ export function AccountMenu({ client = defaultClient }: AccountMenuProps) {
     onSettings: openSettings,
     onChatHistory: () => sidebarOpen.set(true),
     onProjects: () => projectsPageOpen.set(true),
+    onMySites: () => mySitesPageOpen.set(true),
     onSignOut: () => void signOut(client),
   };
 

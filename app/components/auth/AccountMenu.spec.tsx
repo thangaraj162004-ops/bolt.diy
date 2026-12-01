@@ -195,6 +195,7 @@ describe('AccountMenu', () => {
       'settings',
       'history',
       'projects',
+      'my-sites',
       'signout',
     ]);
     rows.forEach((row) => expect(row.className).toContain('min-h-[52px]'));

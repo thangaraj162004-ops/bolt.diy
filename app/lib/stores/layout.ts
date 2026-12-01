@@ -38,3 +38,9 @@ export const settingsPanelOpen = atom(false);
 
 /** Phone: whether the full-screen "Projects" page is open. */
 export const projectsPageOpen = atom(false);
+
+/** The Publish dialog (Deploy menu > Publish). */
+export const publishDialogOpen = atom(false);
+
+/** The "My sites" page (account sheet or account menu > My sites). */
+export const mySitesPageOpen = atom(false);
