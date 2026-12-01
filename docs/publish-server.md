@@ -1,0 +1,141 @@
+# Publish: the server side (Task 10D)
+
+A signed-in user with an active paid plan publishes a built site (static files)
+and gets a live link:
+
+    https://s-<slug>.<CF_SITES_SUBDOMAIN>.workers.dev
+    for example https://s-ab12cd34.crp831035.workers.dev
+
+Each site is **one Cloudflare Worker named `s-<slug>`** with static files only,
+in the separate "sites" Cloudflare account (design B in
+`docs/publish-plan-b.md`). There is no button yet: this is the server only.
+
+## How it works
+
+Routes (`app/routes/api.publish.ts`, logic in `app/lib/.server/publish/`):
+
+| Route | What it does |
+|---|---|
+| `POST /api/publish` | Body `{ title, projectId?, slug?, files: [{ path, contentBase64 }] }`. Without `slug`: a new site. With `slug`: updates one of your own live sites. Answers `{ ok, updated, site: { slug, link, title, status, fileCount, totalBytes, ... } }`. |
+| `DELETE /api/publish` | Body `{ slug }`. Your own sites only. Deletes the Worker and marks the row `removed`. |
+| `GET /api/publish` | Your own sites (live and removed) with links, plus `used` and `limit`. |
+
+Every request needs the Supabase access token in `Authorization: Bearer ...`.
+
+Publishing a new site, in order:
+1. Checks: signed in, active plan, at most 10 tries in the last hour, then the
+   body (paths, file types, sizes, `index.html`), your plan's site limit and the
+   global cap.
+2. A random slug of 8 to 10 lowercase letters and digits that is not used yet.
+3. Cloudflare (`app/lib/.server/publish/cloudflare.ts`, checked against the official
+   "Direct Uploads" docs): upload session with the file list and hashes, upload
+   the files Cloudflare asks for, deploy the Worker, turn on its workers.dev link.
+   - The site gets `not_found_handling: single-page-application` (a page link
+     that does not match a file shows `index.html`).
+   - It gets a `_headers` file: `X-Content-Type-Options: nosniff` and
+     `Referrer-Policy: strict-origin-when-cross-origin`.
+   - The Worker runs no user code. The API needs one script, so every site gets
+     the same tiny fixed script, which only answers "Not found" for a missing
+     file. Page views are static-file requests: free and unlimited.
+4. Saves the row in `published_sites`. If anything fails after the Worker may
+   exist, the Worker is deleted again, so no slot is wasted. A failed update
+   leaves the old version live.
+
+Error answers look like `{ error: true, code, message, statusCode }`. The codes
+are: `publish_unavailable`, `login_required`, `plan_required`, `site_limit`
+(with `used` and `limit`), `global_limit`, `rate_limited`, `bad_request`,
+`empty_site`, `no_index`, `too_many_files`, `too_large`, `file_too_large`,
+`bad_path` and `bad_file_type` (with `path`), `site_not_found`, `deploy_failed`,
+`remove_failed` and `server_error`.
+
+## Limits
+
+All are in `app/lib/publish/limits.ts`:
+
+- Live sites per user: **Pro 5, Ultra 20** (Enterprise 20 for now). You need an
+  active plan (`profiles.plan_until` in the future).
+- **90 live sites in total.** The free Cloudflare account allows 100 Workers,
+  and the test Worker `codeapp-site` uses one.
+- Per site: at most **10 MB in total, 500 files, 25 MiB per file**. Sizes are
+  counted from the data itself, never taken from the browser.
+- **10 publish or update tries per hour** per user. A try that reached
+  Cloudflare counts even if it failed; a request refused at once (bad file) does not.
+- File types: `html css js mjs json txt svg png jpg jpeg webp gif ico woff woff2`.
+  Everything else is refused (`php`, `exe`, `wasm`, `zip`, no extension, ...).
+- Paths must be relative: no leading `/`, no `..`, no empty parts, no hidden files
+  (`.env`), no backslashes or spaces, at most 200 characters. `index.html` must
+  be at the top.
+
+## Secrets
+
+These are runtime secrets on the `codeapp-ai` Worker (already set). They are never
+`VITE_`, never sent to the browser and never logged:
+
+- `CF_SITES_API_TOKEN`: the sites account token (*Workers Scripts: Edit*, that account only)
+- `CF_SITES_ACCOUNT_ID`: the sites account's ID
+- `CF_SITES_SUBDOMAIN`: only the name, for example `crp831035` (without `.workers.dev`)
+
+The routes also use `SUPABASE_SECRET_KEY` and `VITE_SUPABASE_URL`, like payments.
+If any of these is missing, every publish route answers **503** "Publishing is not
+set up on this server yet." and changes nothing.
+
+## Take a site down by hand
+
+1. In the **sites** Cloudflare account, open **Workers & Pages**.
+2. Open the Worker **`s-<slug>`** (the slug is in the link).
+3. Go to **Settings**, scroll down, tap **Delete**, and confirm.
+4. In Supabase, mark the row removed: **SQL Editor > New query**, paste this, put
+   in the slug, and tap **Run**:
+
+   ```sql
+   update public.published_sites
+      set status = 'removed', removed_at = now(), removed_reason = 'taken down by admin', updated_at = now()
+    where slug = 'ab12cd34';
+   ```
+
+When a user account is deleted, its rows are deleted too, but its Workers stay
+in Cloudflare. Delete them by hand as above.
+
+## Run migration 0006 in Supabase (on an Android phone)
+
+1. Open **supabase.com** in Chrome and sign in.
+2. Open the project **"CodeApp AI"**.
+3. Open the menu (☰, top left) and tap **SQL Editor**.
+4. Tap **New query** (or **+**).
+5. In this repository, open `supabase/migrations/0006_published_sites.sql`.
+   Tap **Raw**, then select all and copy.
+6. Paste it into the empty query box and tap **Run**.
+   You should see "Success. No rows returned".
+7. Check that it worked: tap **New query**, paste this, and tap **Run**:
+
+   ```sql
+   select table_name from information_schema.tables
+    where table_schema = 'public' and table_name in ('published_sites', 'publish_events');
+   ```
+
+   You should see **two rows**: `published_sites` and `publish_events`. You can
+   also open **Table Editor** from the menu: both tables are listed, each with
+   the "RLS enabled" label.
+
+Run it **once**. A second run fails with "already exists", which is harmless.
+
+## CPU time (Cloudflare free plan: 10 ms per request)
+
+Waiting for Cloudflare and Supabase does not count as CPU time. Reading the
+body, checking it and hashing the files does: roughly **10 ms per MB** of site.
+- A typical site (one `index.html` of 100 to 300 KB) uses a few milliseconds: fine.
+- **Sites over about 1 MB may go over 10 ms.** Cloudflare can then stop the
+  request with error 1102.
+- If that happens often, either move `codeapp-ai` to the Workers Paid plan
+  ($5 a month, 30 s CPU), or lower `MAX_SITE_BYTES` in `app/lib/publish/limits.ts`.
+
+## Not checked against Cloudflare yet
+
+- The multipart format of the file upload (each file is a form part named by
+  its hash) follows Wrangler's behaviour; the docs only say "multipart form
+  data, base64".
+- Free accounts allow 50 outgoing requests per request. A publish uses about 13,
+  plus one per upload batch that Cloudflare asks for. More than 30 batches is
+  refused as `deploy_failed`.
+- Tests use a fake Cloudflare and a fake Supabase. Try one real publish before
+  showing the button to users.

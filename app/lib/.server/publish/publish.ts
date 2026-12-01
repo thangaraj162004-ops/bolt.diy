@@ -1,0 +1,712 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { CloudflareError, deleteSiteWorker, deploySite, type SiteFile, type SitesConfig } from './cloudflare';
+import { readBodyText } from '~/lib/.server/api/read-body';
+import { getBearerToken } from '~/lib/.server/credits';
+import {
+  ALLOWED_FILE_TYPES,
+  GLOBAL_LIVE_SITES_CAP,
+  MAX_FILE_BYTES,
+  MAX_PUBLISHES_PER_HOUR,
+  MAX_SITE_BYTES,
+  MAX_SITE_FILES,
+  SITES_PER_PLAN,
+  SLUG_PATTERN,
+  fileExtension,
+  pathProblem,
+  sanitizeTitle,
+  siteLink,
+  workerName,
+} from '~/lib/publish/limits';
+import { createScopedLogger } from '~/utils/logger';
+
+/**
+ * Publish (server only), design B of docs/publish-plan-b.md: each published
+ * site is one Cloudflare Worker `s-<slug>` with static files only, in the
+ * separate "sites" Cloudflare account.
+ *
+ *   POST   /api/publish  publish a new site, or update one of your own (slug)
+ *   DELETE /api/publish  remove one of your own sites
+ *   GET    /api/publish  list your own sites
+ *
+ * Secrets (CF_SITES_API_TOKEN, CF_SITES_ACCOUNT_ID, CF_SITES_SUBDOMAIN,
+ * SUPABASE_SECRET_KEY) come only from the Worker's runtime env, are never sent
+ * to the browser and are never logged. Request bodies are never logged.
+ */
+
+const logger = createScopedLogger('publish');
+
+/** 10 MB of files is about 13.4 MB as base64, plus JSON and paths. */
+const MAX_BODY_BYTES = 15 * 1024 * 1024;
+const MAX_SMALL_BODY_BYTES = 16 * 1024;
+
+const SLUG_ATTEMPTS = 5;
+const PROJECT_ID = /^[A-Za-z0-9_-]{1,100}$/;
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+
+export interface PublishDeps {
+  /** The Worker env (context.cloudflare.env). */
+  env: unknown;
+  fetch?: typeof fetch;
+  createSupabase?: typeof createClient;
+  now?: () => Date;
+  randomSlug?: () => string;
+}
+
+/* ---------------------------------------------------------------- responses */
+
+export type PublishErrorCode =
+  | 'publish_unavailable'
+  | 'login_required'
+  | 'plan_required'
+  | 'site_limit'
+  | 'global_limit'
+  | 'rate_limited'
+  | 'bad_request'
+  | 'empty_site'
+  | 'no_index'
+  | 'too_many_files'
+  | 'too_large'
+  | 'file_too_large'
+  | 'bad_path'
+  | 'bad_file_type'
+  | 'site_not_found'
+  | 'deploy_failed'
+  | 'remove_failed'
+  | 'server_error';
+
+const ERRORS: Record<PublishErrorCode, { status: number; message: string }> = {
+  publish_unavailable: { status: 503, message: 'Publishing is not set up on this server yet.' },
+  login_required: { status: 401, message: 'Please log in to publish.' },
+  plan_required: { status: 403, message: 'Publishing needs an active Pro or Ultra plan.' },
+  site_limit: { status: 403, message: 'You have reached the number of sites your plan allows.' },
+  global_limit: { status: 503, message: 'Publishing is full right now. Please try again later.' },
+  rate_limited: {
+    status: 429,
+    message: `You can publish ${MAX_PUBLISHES_PER_HOUR} times per hour. Please wait a bit.`,
+  },
+  bad_request: { status: 400, message: 'The publish request is not valid.' },
+  empty_site: { status: 400, message: 'There are no files to publish.' },
+  no_index: { status: 400, message: 'The site needs an index.html file.' },
+  too_many_files: { status: 413, message: `A site can have at most ${MAX_SITE_FILES} files.` },
+  too_large: { status: 413, message: 'A site can be at most 10 MB.' },
+  file_too_large: { status: 413, message: 'A file can be at most 25 MB.' },
+  bad_path: { status: 400, message: 'A file name is not allowed.' },
+  bad_file_type: { status: 400, message: 'This file type cannot be published.' },
+  site_not_found: { status: 404, message: 'This site was not found.' },
+  deploy_failed: { status: 502, message: 'Could not publish the site. Please try again.' },
+  remove_failed: { status: 502, message: 'Could not remove the site. Please try again.' },
+  server_error: { status: 500, message: 'Something went wrong. Please try again.' },
+};
+
+export function publishError(code: PublishErrorCode, extra: Record<string, unknown> = {}): Response {
+  const { status, message } = ERRORS[code];
+  return Response.json({ error: true, code, message, statusCode: status, ...extra }, { status });
+}
+
+/* ---------------------------------------------------------------- configuration */
+
+type SecretName = 'CF_SITES_API_TOKEN' | 'CF_SITES_ACCOUNT_ID' | 'CF_SITES_SUBDOMAIN' | 'SUPABASE_SECRET_KEY';
+
+const SECRET_NAMES: SecretName[] = [
+  'CF_SITES_API_TOKEN',
+  'CF_SITES_ACCOUNT_ID',
+  'CF_SITES_SUBDOMAIN',
+  'SUPABASE_SECRET_KEY',
+];
+
+/** A runtime variable: the Worker env first, then process.env (local dev). Never import.meta.env. */
+function readRuntime(name: SecretName, env: unknown): string | undefined {
+  const fromEnv = typeof env === 'object' && env ? (env as Record<string, unknown>)[name] : undefined;
+  const value = fromEnv ?? (typeof process === 'undefined' ? undefined : process.env[name]);
+
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function readSupabaseUrl(env: unknown): string | undefined {
+  const fromEnv = typeof env === 'object' && env ? (env as Record<string, unknown>).VITE_SUPABASE_URL : undefined;
+
+  const value =
+    import.meta.env.VITE_SUPABASE_URL ||
+    fromEnv ||
+    (typeof process === 'undefined' ? undefined : process.env.VITE_SUPABASE_URL);
+
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+interface PublishConfig {
+  sites: SitesConfig;
+  subdomain: string;
+  supabaseUrl: string;
+  secretKey: string;
+}
+
+/** The configuration, or undefined (the names of missing values are logged, never the values). */
+function readConfig(env: unknown): PublishConfig | undefined {
+  const values = Object.fromEntries(SECRET_NAMES.map((name) => [name, readRuntime(name, env)])) as Record<
+    SecretName,
+    string | undefined
+  >;
+
+  const supabaseUrl = readSupabaseUrl(env);
+  const missing = [...SECRET_NAMES.filter((name) => !values[name]), ...(supabaseUrl ? [] : ['VITE_SUPABASE_URL'])];
+
+  // only "crp831035"-style names: a value with ".workers.dev" or a dot is a mistake
+  const subdomain = values.CF_SITES_SUBDOMAIN;
+
+  if (subdomain && !/^[a-z0-9-]{1,63}$/i.test(subdomain)) {
+    missing.push('CF_SITES_SUBDOMAIN (only the name, without .workers.dev)');
+  }
+
+  if (missing.length) {
+    logger.warn(`Publishing is off: missing ${missing.join(', ')}`);
+    return undefined;
+  }
+
+  return {
+    sites: { accountId: values.CF_SITES_ACCOUNT_ID!, apiToken: values.CF_SITES_API_TOKEN! },
+    subdomain: subdomain!.toLowerCase(),
+    supabaseUrl: supabaseUrl!,
+    secretKey: values.SUPABASE_SECRET_KEY!,
+  };
+}
+
+function adminClient(deps: PublishDeps, config: PublishConfig): SupabaseClient {
+  return (deps.createSupabase ?? createClient)(config.supabaseUrl, config.secretKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+}
+
+/** The signed-in user (Supabase access token in the Authorization header), checked with Supabase Auth. */
+async function requireUser(request: Request, admin: SupabaseClient): Promise<{ id: string } | undefined> {
+  const token = getBearerToken(request);
+
+  if (!token) {
+    return undefined;
+  }
+
+  try {
+    const { data, error } = await admin.auth.getUser(token);
+    return error || !data.user ? undefined : { id: data.user.id };
+  } catch {
+    return undefined;
+  }
+}
+
+/* ---------------------------------------------------------------- the request body */
+
+interface PublishBody {
+  title: string;
+  projectId: string | null;
+  slug?: string;
+  files: SiteFile[];
+}
+
+type Parsed = { ok: true; body: PublishBody } | { ok: false; code: PublishErrorCode; path?: string };
+
+/** The real size of base64 data, from its length (no loop over the bytes). */
+function base64Bytes(base64: string): number {
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  return (base64.length / 4) * 3 - padding;
+}
+
+/** Checks the whole body: paths, types, sizes (counted from the data, never from the client). */
+export function parsePublishBody(value: unknown): Parsed {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, code: 'bad_request' };
+  }
+
+  const raw = value as Record<string, unknown>;
+
+  if (raw.slug !== undefined && raw.slug !== null && (typeof raw.slug !== 'string' || !SLUG_PATTERN.test(raw.slug))) {
+    return { ok: false, code: 'bad_request' };
+  }
+
+  const projectId = raw.projectId ?? raw.project_id ?? null;
+
+  if (projectId !== null && (typeof projectId !== 'string' || !PROJECT_ID.test(projectId))) {
+    return { ok: false, code: 'bad_request' };
+  }
+
+  if (!Array.isArray(raw.files)) {
+    return { ok: false, code: 'bad_request' };
+  }
+
+  if (raw.files.length === 0) {
+    return { ok: false, code: 'empty_site' };
+  }
+
+  if (raw.files.length > MAX_SITE_FILES) {
+    return { ok: false, code: 'too_many_files' };
+  }
+
+  const files: SiteFile[] = [];
+  const seen = new Set<string>();
+
+  let total = 0;
+
+  for (const entry of raw.files as unknown[]) {
+    const file = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+    const { path, contentBase64 } = file;
+    const problem = pathProblem(path);
+
+    if (problem) {
+      return { ok: false, code: problem, path: typeof path === 'string' ? path.slice(0, 100) : undefined };
+    }
+
+    const filePath = path as string;
+
+    if (seen.has(filePath.toLowerCase())) {
+      return { ok: false, code: 'bad_path', path: filePath };
+    }
+
+    seen.add(filePath.toLowerCase());
+
+    if (typeof contentBase64 !== 'string' || contentBase64.length % 4 !== 0 || !BASE64.test(contentBase64)) {
+      return { ok: false, code: 'bad_request', path: filePath };
+    }
+
+    const bytes = base64Bytes(contentBase64);
+
+    if (bytes > MAX_FILE_BYTES) {
+      return { ok: false, code: 'file_too_large', path: filePath };
+    }
+
+    total += bytes;
+
+    if (total > MAX_SITE_BYTES) {
+      return { ok: false, code: 'too_large' };
+    }
+
+    const extension = fileExtension(filePath);
+    files.push({ path: filePath, base64: contentBase64, bytes, extension, contentType: ALLOWED_FILE_TYPES[extension] });
+  }
+
+  if (total === 0) {
+    return { ok: false, code: 'empty_site' };
+  }
+
+  if (!files.some((file) => file.path === 'index.html')) {
+    return { ok: false, code: 'no_index' };
+  }
+
+  return {
+    ok: true,
+    body: {
+      title: sanitizeTitle(raw.title),
+      projectId: projectId as string | null,
+      slug: (raw.slug as string | undefined) ?? undefined,
+      files,
+    },
+  };
+}
+
+async function readJson(request: Request, maxBytes: number): Promise<{ value?: unknown; tooLarge?: boolean }> {
+  try {
+    return { value: JSON.parse(await readBodyText(request, { maxBytes, timeoutMs: 60_000 })) as unknown };
+  } catch (error) {
+    return { tooLarge: error instanceof Error && error.name === 'PayloadTooLargeError' };
+  }
+}
+
+/* ---------------------------------------------------------------- helpers */
+
+const SLUG_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+
+/** 8 to 10 random lowercase letters and digits (native crypto). */
+export function randomSlug(): string {
+  const random = crypto.getRandomValues(new Uint8Array(11));
+  const length = 8 + (random[0] % 3);
+
+  return Array.from(random.subarray(1, 1 + length), (value) => SLUG_ALPHABET[value % SLUG_ALPHABET.length]).join('');
+}
+
+interface Profile {
+  plan: string | null;
+  plan_until: string | null;
+}
+
+/** The user's active plan, or undefined when there is none (or it has ended). */
+async function activePlan(admin: SupabaseClient, userId: string, now: Date): Promise<string | undefined> {
+  const { data, error } = await admin.from('profiles').select('plan, plan_until').eq('id', userId).maybeSingle();
+
+  if (error) {
+    throw new Error('profile read failed');
+  }
+
+  const profile = data as Profile | null;
+  const until = profile?.plan_until ? Date.parse(profile.plan_until) : NaN;
+
+  return profile?.plan && profile.plan in SITES_PER_PLAN && until > now.getTime() ? profile.plan : undefined;
+}
+
+async function countRows(query: PromiseLike<{ count: number | null; error: unknown }>): Promise<number> {
+  const { count, error } = await query;
+
+  if (error) {
+    throw new Error('count failed');
+  }
+
+  return count ?? 0;
+}
+
+interface SiteRow {
+  slug: string;
+  title: string;
+  status: 'live' | 'removed';
+  file_count: number;
+  total_bytes: number;
+  project_id: string | null;
+  created_at: string;
+  updated_at: string;
+  removed_at: string | null;
+}
+
+const SITE_COLUMNS = 'slug, title, status, file_count, total_bytes, project_id, created_at, updated_at, removed_at';
+
+function siteView(row: SiteRow, subdomain: string) {
+  return {
+    slug: row.slug,
+    title: row.title,
+    link: siteLink(row.slug, subdomain),
+    status: row.status,
+    fileCount: row.file_count,
+    totalBytes: row.total_bytes,
+    projectId: row.project_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    removedAt: row.removed_at,
+  };
+}
+
+function logFailure(action: string, error: unknown) {
+  if (error instanceof CloudflareError) {
+    logger.error(`${action}: ${error.message}`);
+  } else {
+    logger.error(`${action} failed: ${error instanceof Error ? error.name : 'unknown error'}`);
+  }
+}
+
+/* ---------------------------------------------------------------- POST /api/publish */
+
+export async function publishSite(request: Request, deps: PublishDeps): Promise<Response> {
+  const config = readConfig(deps.env);
+
+  if (!config) {
+    return publishError('publish_unavailable');
+  }
+
+  const admin = adminClient(deps, config);
+  const user = await requireUser(request, admin);
+
+  if (!user) {
+    return publishError('login_required');
+  }
+
+  const now = deps.now?.() ?? new Date();
+  const fetchFn = deps.fetch ?? fetch;
+
+  try {
+    const plan = await activePlan(admin, user.id, now);
+
+    if (!plan) {
+      return publishError('plan_required');
+    }
+
+    // rate limit before reading the big body: failed tries count too
+    const hourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
+
+    const recent = await countRows(
+      admin
+        .from('publish_events')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+        .gte('created_at', hourAgo),
+    );
+
+    if (recent >= MAX_PUBLISHES_PER_HOUR) {
+      return publishError('rate_limited');
+    }
+
+    const { value, tooLarge } = await readJson(request, MAX_BODY_BYTES);
+
+    if (tooLarge) {
+      return publishError('too_large');
+    }
+
+    const parsed = parsePublishBody(value);
+
+    if (!parsed.ok) {
+      return publishError(parsed.code, parsed.path ? { path: parsed.path } : {});
+    }
+
+    const { body } = parsed;
+    const action = body.slug ? 'update' : 'publish';
+
+    const { error: eventError } = await admin.from('publish_events').insert({ user_id: user.id, action });
+
+    if (eventError) {
+      throw new Error('event insert failed');
+    }
+
+    /* ------------------------------------------ update one of the user's own live sites */
+
+    if (body.slug) {
+      const { data: existing, error } = await admin
+        .from('published_sites')
+        .select(SITE_COLUMNS)
+        .eq('slug', body.slug)
+        .eq('user_id', user.id)
+        .eq('status', 'live')
+        .maybeSingle();
+
+      if (error) {
+        throw new Error('site read failed');
+      }
+
+      if (!existing) {
+        return publishError('site_not_found');
+      }
+
+      try {
+        // the old version stays live if this fails, so nothing is deleted
+        await deploySite(config.sites, workerName(body.slug), body.files, fetchFn);
+      } catch (deployError) {
+        logFailure('update', deployError);
+        return publishError('deploy_failed');
+      }
+
+      const { data: row, error: updateError } = await admin
+        .from('published_sites')
+        .update({
+          title: body.title,
+          project_id: body.projectId ?? (existing as SiteRow).project_id,
+          file_count: body.files.length,
+          total_bytes: body.files.reduce((sum, file) => sum + file.bytes, 0),
+          updated_at: now.toISOString(),
+        })
+        .eq('slug', body.slug)
+        .eq('user_id', user.id)
+        .select(SITE_COLUMNS)
+        .single();
+
+      if (updateError || !row) {
+        throw new Error('site update failed');
+      }
+
+      return Response.json({ ok: true, updated: true, site: siteView(row as SiteRow, config.subdomain) });
+    }
+
+    /* ------------------------------------------ a new site */
+
+    const own = await countRows(
+      admin
+        .from('published_sites')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', user.id)
+        .eq('status', 'live'),
+    );
+
+    const allowed = SITES_PER_PLAN[plan] ?? 0;
+
+    if (own >= allowed) {
+      return publishError('site_limit', { used: own, limit: allowed });
+    }
+
+    const live = await countRows(
+      admin.from('published_sites').select('id', { count: 'exact', head: true }).eq('status', 'live'),
+    );
+
+    if (live >= GLOBAL_LIVE_SITES_CAP) {
+      return publishError('global_limit');
+    }
+
+    let slug: string | undefined;
+
+    for (let attempt = 0; attempt < SLUG_ATTEMPTS && !slug; attempt++) {
+      const candidate = (deps.randomSlug ?? randomSlug)();
+
+      const taken = await countRows(
+        admin.from('published_sites').select('id', { count: 'exact', head: true }).eq('slug', candidate),
+      );
+
+      if (!taken && SLUG_PATTERN.test(candidate)) {
+        slug = candidate;
+      }
+    }
+
+    if (!slug) {
+      throw new Error('no free slug');
+    }
+
+    let scriptMayExist = false;
+
+    const cleanUp = async () => {
+      if (!scriptMayExist) {
+        return;
+      }
+
+      try {
+        await deleteSiteWorker(config.sites, workerName(slug), fetchFn);
+      } catch (cleanupError) {
+        // the Worker stays: it must be deleted by hand (docs/publish-server.md)
+        logFailure(`cleanup of ${workerName(slug)}`, cleanupError);
+      }
+    };
+
+    try {
+      await deploySite(config.sites, workerName(slug), body.files, fetchFn, () => {
+        scriptMayExist = true;
+      });
+    } catch (deployError) {
+      logFailure('publish', deployError);
+      await cleanUp();
+
+      return publishError('deploy_failed');
+    }
+
+    const { data: row, error: insertError } = await admin
+      .from('published_sites')
+      .insert({
+        user_id: user.id,
+        slug,
+        project_id: body.projectId,
+        title: body.title,
+        status: 'live',
+        file_count: body.files.length,
+        total_bytes: body.files.reduce((sum, file) => sum + file.bytes, 0),
+        created_at: now.toISOString(),
+        updated_at: now.toISOString(),
+      })
+      .select(SITE_COLUMNS)
+      .single();
+
+    if (insertError || !row) {
+      logFailure('publish', new Error('site insert failed'));
+      await cleanUp();
+
+      return publishError('server_error');
+    }
+
+    return Response.json({ ok: true, updated: false, site: siteView(row as SiteRow, config.subdomain) });
+  } catch (error) {
+    logFailure('publish', error);
+    return publishError('server_error');
+  }
+}
+
+/* ---------------------------------------------------------------- DELETE /api/publish */
+
+export async function unpublishSite(request: Request, deps: PublishDeps): Promise<Response> {
+  const config = readConfig(deps.env);
+
+  if (!config) {
+    return publishError('publish_unavailable');
+  }
+
+  const admin = adminClient(deps, config);
+  const user = await requireUser(request, admin);
+
+  if (!user) {
+    return publishError('login_required');
+  }
+
+  const { value } = await readJson(request, MAX_SMALL_BODY_BYTES);
+  const slug = value && typeof value === 'object' ? (value as Record<string, unknown>).slug : undefined;
+
+  if (typeof slug !== 'string' || !SLUG_PATTERN.test(slug)) {
+    return publishError('bad_request');
+  }
+
+  const now = deps.now?.() ?? new Date();
+
+  try {
+    // owner only: another user's site looks exactly like a missing one
+    const { data: existing, error } = await admin
+      .from('published_sites')
+      .select(SITE_COLUMNS)
+      .eq('slug', slug)
+      .eq('user_id', user.id)
+      .eq('status', 'live')
+      .maybeSingle();
+
+    if (error) {
+      throw new Error('site read failed');
+    }
+
+    if (!existing) {
+      return publishError('site_not_found');
+    }
+
+    try {
+      await deleteSiteWorker(config.sites, workerName(slug), deps.fetch ?? fetch);
+    } catch (deleteError) {
+      logFailure('unpublish', deleteError);
+      return publishError('remove_failed');
+    }
+
+    const { data: row, error: updateError } = await admin
+      .from('published_sites')
+      .update({
+        status: 'removed',
+        removed_at: now.toISOString(),
+        removed_reason: 'owner',
+        updated_at: now.toISOString(),
+      })
+      .eq('slug', slug)
+      .eq('user_id', user.id)
+      .select(SITE_COLUMNS)
+      .single();
+
+    if (updateError || !row) {
+      throw new Error('site update failed');
+    }
+
+    return Response.json({ ok: true, site: siteView(row as SiteRow, config.subdomain) });
+  } catch (error) {
+    logFailure('unpublish', error);
+    return publishError('server_error');
+  }
+}
+
+/* ---------------------------------------------------------------- GET /api/publish */
+
+export async function listSites(request: Request, deps: PublishDeps): Promise<Response> {
+  const config = readConfig(deps.env);
+
+  if (!config) {
+    return publishError('publish_unavailable');
+  }
+
+  const admin = adminClient(deps, config);
+  const user = await requireUser(request, admin);
+
+  if (!user) {
+    return publishError('login_required');
+  }
+
+  try {
+    const { data, error } = await admin
+      .from('published_sites')
+      .select(SITE_COLUMNS)
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) {
+      throw new Error('list failed');
+    }
+
+    const plan = await activePlan(admin, user.id, deps.now?.() ?? new Date());
+    const sites = ((data ?? []) as SiteRow[]).map((row) => siteView(row, config.subdomain));
+
+    return Response.json({
+      ok: true,
+      sites,
+      used: sites.filter((site) => site.status === 'live').length,
+      limit: plan ? (SITES_PER_PLAN[plan] ?? 0) : 0,
+    });
+  } catch (error) {
+    logFailure('list', error);
+    return publishError('server_error');
+  }
+}
