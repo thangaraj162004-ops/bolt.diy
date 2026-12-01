@@ -1,5 +1,6 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { CloudflareError, deleteSiteWorker, deploySite, type SiteFile, type SitesConfig } from './cloudflare';
+import { sanitizeProviderMessage } from '~/lib/.server/api/provider-errors';
 import { readBodyText } from '~/lib/.server/api/read-body';
 import { getBearerToken } from '~/lib/.server/credits';
 import {
@@ -330,7 +331,7 @@ async function activePlan(admin: SupabaseClient, userId: string, now: Date): Pro
   const { data, error } = await admin.from('profiles').select('plan, plan_until').eq('id', userId).maybeSingle();
 
   if (error) {
-    throw new Error('profile read failed');
+    throw databaseError(error);
   }
 
   const profile = data as Profile | null;
@@ -343,7 +344,7 @@ async function countRows(query: PromiseLike<{ count: number | null; error: unkno
   const { count, error } = await query;
 
   if (error) {
-    throw new Error('count failed');
+    throw databaseError(error);
   }
 
   return count ?? 0;
@@ -386,16 +387,94 @@ function logFailure(action: string, error: unknown) {
   }
 }
 
+/* ---------------------------------------------------------------- failures with a step name */
+
+/** Where a request failed. Sent back (and logged) so the cause can be told apart; never a secret. */
+export type FailStep =
+  | 'load_settings'
+  | 'connect_database'
+  | 'check_login'
+  | 'read_plan'
+  | 'check_rate_limit'
+  | 'read_body'
+  | 'log_attempt'
+  | 'read_site'
+  | 'count_sites'
+  | 'pick_slug'
+  | 'deploy'
+  | 'save_site'
+  | 'remove_site'
+  | 'list_sites';
+
+interface StepTracker {
+  step: FailStep;
+}
+
+/** A Supabase (PostgREST) error as an Error with its code and message, for the log line. */
+function databaseError(error: unknown): Error {
+  const record = (error && typeof error === 'object' ? error : {}) as { code?: unknown; message?: unknown };
+  const code = typeof record.code === 'string' ? `${record.code}: ` : '';
+
+  const failure = new Error(
+    `${code}${typeof record.message === 'string' ? record.message : 'database request failed'}`,
+  );
+  failure.name = 'DatabaseError';
+
+  return failure;
+}
+
+/**
+ * An unexpected failure: ONE JSON log line (event, action, step, error name, and
+ * a message cut to 200 characters with keys, tokens and links removed; never
+ * headers or the request body), and a 500 JSON answer with the step name.
+ */
+export function stepFailure(action: 'publish' | 'unpublish' | 'list', step: FailStep, error: unknown): Response {
+  const name = error instanceof Error ? error.name : typeof error;
+  const raw = error instanceof Error ? error.message : String(error);
+
+  console.error(
+    JSON.stringify({ event: 'publish_failed', action, step, name, message: sanitizeProviderMessage(raw, 200) }),
+  );
+
+  return Response.json(
+    { error: 'server_error', code: 'server_error', step, message: ERRORS.server_error.message, statusCode: 500 },
+    { status: 500 },
+  );
+}
+
+/** Runs a handler; anything it throws becomes stepFailure with the step it had reached. */
+async function withSteps(
+  action: 'publish' | 'unpublish' | 'list',
+  run: (at: StepTracker) => Promise<Response>,
+): Promise<Response> {
+  const at: StepTracker = { step: 'load_settings' };
+
+  try {
+    return await run(at);
+  } catch (error) {
+    return stepFailure(action, at.step, error);
+  }
+}
+
 /* ---------------------------------------------------------------- POST /api/publish */
 
-export async function publishSite(request: Request, deps: PublishDeps): Promise<Response> {
+export function publishSite(request: Request, deps: PublishDeps): Promise<Response> {
+  return withSteps('publish', (at) => publishSteps(request, deps, at));
+}
+
+async function publishSteps(request: Request, deps: PublishDeps, at: StepTracker): Promise<Response> {
   const config = readConfig(deps.env);
 
   if (!config) {
-    return publishError('publish_unavailable');
+    return publishError('publish_unavailable', { step: 'load_settings' });
   }
 
+  at.step = 'connect_database';
+
   const admin = adminClient(deps, config);
+
+  at.step = 'check_login';
+
   const user = await requireUser(request, admin);
 
   if (!user) {
@@ -405,7 +484,9 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
   const now = deps.now?.() ?? new Date();
   const fetchFn = deps.fetch ?? fetch;
 
-  try {
+  {
+    at.step = 'read_plan';
+
     const plan = await activePlan(admin, user.id, now);
 
     if (!plan) {
@@ -413,6 +494,8 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
     }
 
     // rate limit before reading the big body: failed tries count too
+    at.step = 'check_rate_limit';
+
     const hourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
 
     const recent = await countRows(
@@ -440,6 +523,8 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
       return publishError('rate_limited', { retryAt: retryAt.toISOString() });
     }
 
+    at.step = 'read_body';
+
     const { value, tooLarge } = await readJson(request, MAX_BODY_BYTES);
 
     if (tooLarge) {
@@ -455,15 +540,19 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
     const { body } = parsed;
     const action = body.slug ? 'update' : 'publish';
 
+    at.step = 'log_attempt';
+
     const { error: eventError } = await admin.from('publish_events').insert({ user_id: user.id, action });
 
     if (eventError) {
-      throw new Error('event insert failed');
+      throw databaseError(eventError);
     }
 
     /* ------------------------------------------ update one of the user's own live sites */
 
     if (body.slug) {
+      at.step = 'read_site';
+
       const { data: existing, error } = await admin
         .from('published_sites')
         .select(SITE_COLUMNS)
@@ -473,7 +562,7 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
         .maybeSingle();
 
       if (error) {
-        throw new Error('site read failed');
+        throw databaseError(error);
       }
 
       if (!existing) {
@@ -487,6 +576,8 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
         logFailure('update', deployError);
         return publishError('deploy_failed');
       }
+
+      at.step = 'save_site';
 
       const { data: row, error: updateError } = await admin
         .from('published_sites')
@@ -503,13 +594,15 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
         .single();
 
       if (updateError || !row) {
-        throw new Error('site update failed');
+        throw databaseError(updateError ?? { message: 'no row returned' });
       }
 
       return Response.json({ ok: true, updated: true, site: siteView(row as SiteRow, config.subdomain) });
     }
 
     /* ------------------------------------------ a new site */
+
+    at.step = 'count_sites';
 
     const own = await countRows(
       admin
@@ -532,6 +625,8 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
     if (live >= GLOBAL_LIVE_SITES_CAP) {
       return publishError('global_limit');
     }
+
+    at.step = 'pick_slug';
 
     let slug: string | undefined;
 
@@ -577,6 +672,8 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
       return publishError('deploy_failed');
     }
 
+    at.step = 'save_site';
+
     const { data: row, error: insertError } = await admin
       .from('published_sites')
       .insert({
@@ -594,34 +691,40 @@ export async function publishSite(request: Request, deps: PublishDeps): Promise<
       .single();
 
     if (insertError || !row) {
-      logFailure('publish', new Error('site insert failed'));
       await cleanUp();
-
-      return publishError('server_error');
+      throw databaseError(insertError ?? { message: 'no row returned' });
     }
 
     return Response.json({ ok: true, updated: false, site: siteView(row as SiteRow, config.subdomain) });
-  } catch (error) {
-    logFailure('publish', error);
-    return publishError('server_error');
   }
 }
 
 /* ---------------------------------------------------------------- DELETE /api/publish */
 
-export async function unpublishSite(request: Request, deps: PublishDeps): Promise<Response> {
+export function unpublishSite(request: Request, deps: PublishDeps): Promise<Response> {
+  return withSteps('unpublish', (at) => unpublishSteps(request, deps, at));
+}
+
+async function unpublishSteps(request: Request, deps: PublishDeps, at: StepTracker): Promise<Response> {
   const config = readConfig(deps.env);
 
   if (!config) {
-    return publishError('publish_unavailable');
+    return publishError('publish_unavailable', { step: 'load_settings' });
   }
 
+  at.step = 'connect_database';
+
   const admin = adminClient(deps, config);
+
+  at.step = 'check_login';
+
   const user = await requireUser(request, admin);
 
   if (!user) {
     return publishError('login_required');
   }
+
+  at.step = 'read_body';
 
   const { value } = await readJson(request, MAX_SMALL_BODY_BYTES);
   const slug = value && typeof value === 'object' ? (value as Record<string, unknown>).slug : undefined;
@@ -632,8 +735,10 @@ export async function unpublishSite(request: Request, deps: PublishDeps): Promis
 
   const now = deps.now?.() ?? new Date();
 
-  try {
+  {
     // owner only: another user's site looks exactly like a missing one
+    at.step = 'read_site';
+
     const { data: existing, error } = await admin
       .from('published_sites')
       .select(SITE_COLUMNS)
@@ -643,7 +748,7 @@ export async function unpublishSite(request: Request, deps: PublishDeps): Promis
       .maybeSingle();
 
     if (error) {
-      throw new Error('site read failed');
+      throw databaseError(error);
     }
 
     if (!existing) {
@@ -656,6 +761,8 @@ export async function unpublishSite(request: Request, deps: PublishDeps): Promis
       logFailure('unpublish', deleteError);
       return publishError('remove_failed');
     }
+
+    at.step = 'remove_site';
 
     const { data: row, error: updateError } = await admin
       .from('published_sites')
@@ -671,33 +778,41 @@ export async function unpublishSite(request: Request, deps: PublishDeps): Promis
       .single();
 
     if (updateError || !row) {
-      throw new Error('site update failed');
+      throw databaseError(updateError ?? { message: 'no row returned' });
     }
 
     return Response.json({ ok: true, site: siteView(row as SiteRow, config.subdomain) });
-  } catch (error) {
-    logFailure('unpublish', error);
-    return publishError('server_error');
   }
 }
 
 /* ---------------------------------------------------------------- GET /api/publish */
 
-export async function listSites(request: Request, deps: PublishDeps): Promise<Response> {
+export function listSites(request: Request, deps: PublishDeps): Promise<Response> {
+  return withSteps('list', (at) => listSteps(request, deps, at));
+}
+
+async function listSteps(request: Request, deps: PublishDeps, at: StepTracker): Promise<Response> {
   const config = readConfig(deps.env);
 
   if (!config) {
-    return publishError('publish_unavailable');
+    return publishError('publish_unavailable', { step: 'load_settings' });
   }
 
+  at.step = 'connect_database';
+
   const admin = adminClient(deps, config);
+
+  at.step = 'check_login';
+
   const user = await requireUser(request, admin);
 
   if (!user) {
     return publishError('login_required');
   }
 
-  try {
+  {
+    at.step = 'list_sites';
+
     const { data, error } = await admin
       .from('published_sites')
       .select(SITE_COLUMNS)
@@ -706,8 +821,10 @@ export async function listSites(request: Request, deps: PublishDeps): Promise<Re
       .limit(100);
 
     if (error) {
-      throw new Error('list failed');
+      throw databaseError(error);
     }
+
+    at.step = 'read_plan';
 
     const plan = await activePlan(admin, user.id, deps.now?.() ?? new Date());
     const sites = ((data ?? []) as SiteRow[]).map((row) => siteView(row, config.subdomain));
@@ -718,8 +835,5 @@ export async function listSites(request: Request, deps: PublishDeps): Promise<Re
       used: sites.filter((site) => site.status === 'live').length,
       limit: plan ? (SITES_PER_PLAN[plan] ?? 0) : 0,
     });
-  } catch (error) {
-    logFailure('list', error);
-    return publishError('server_error');
   }
 }

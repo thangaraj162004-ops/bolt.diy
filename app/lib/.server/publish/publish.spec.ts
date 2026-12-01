@@ -623,3 +623,126 @@ describe('DELETE and GET /api/publish', () => {
     expect((await listSites(request('GET', undefined, ''), deps)).status).toBe(401);
   });
 });
+
+describe('unexpected failures: JSON with the step name and one safe log line (Task 10E-fix2)', () => {
+  /** A Supabase client whose `table` answers with a database error; other calls work as in setup(). */
+  function failingTable(table: string, error: Record<string, unknown>) {
+    const { deps } = setup();
+    const real = deps.createSupabase!;
+
+    const createSupabase = ((...args: Parameters<typeof real>) => {
+      const client = real(...args) as any;
+
+      return {
+        ...client,
+        from: (name: string) => {
+          if (name !== table) {
+            return client.from(name);
+          }
+
+          const failing: any = new Proxy(
+            {},
+            {
+              get: (_target, key) =>
+                key === 'then'
+                  ? (resolve: (value: unknown) => unknown) => resolve({ data: null, count: null, error })
+                  : key === 'maybeSingle' || key === 'single'
+                    ? async () => ({ data: null, error })
+                    : () => failing,
+            },
+          );
+
+          return failing;
+        },
+      };
+    }) as unknown as typeof real;
+
+    return { ...deps, createSupabase };
+  }
+
+  it('a missing table (migration not run) gives 500 JSON with the step, and one JSON log line without secrets', async () => {
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const deps = failingTable('publish_events', {
+      code: 'PGRST205',
+      message: "Could not find the table 'public.publish_events' in the schema cache",
+    });
+
+    const response = await publishSite(request('POST', site()), deps);
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({
+      error: 'server_error',
+      code: 'server_error',
+      step: 'check_rate_limit',
+    });
+
+    const lines = logs.mock.calls.map(([line]) => String(line)).filter((line) => line.includes('publish_failed'));
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0])).toEqual({
+      event: 'publish_failed',
+      action: 'publish',
+      step: 'check_rate_limit',
+      name: 'DatabaseError',
+      message: "PGRST205: Could not find the table 'public.publish_events' in the schema cache",
+    });
+
+    for (const secret of ['cf-token-secret', 'sb_secret_x', 'token-1', 'contentBase64']) {
+      expect(lines[0]).not.toContain(secret);
+    }
+
+    logs.mockRestore();
+  });
+
+  it('names the step for each kind of failure: plan, saving the site, listing, unpublishing', async () => {
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const dbError = { code: '42501', message: 'permission denied for table profiles' };
+
+    const plan = await publishSite(request('POST', site()), failingTable('profiles', dbError));
+    expect(await plan.json()).toMatchObject({ step: 'read_plan' });
+
+    const list = await listSites(request('GET'), failingTable('published_sites', dbError));
+    expect(list.status).toBe(500);
+    expect(await list.json()).toMatchObject({ step: 'list_sites' });
+
+    const remove = await unpublishSite(
+      request('DELETE', { slug: 'abcd1234' }),
+      failingTable('published_sites', dbError),
+    );
+    expect(await remove.json()).toMatchObject({ step: 'read_site' });
+
+    logs.mockRestore();
+  });
+
+  it('a bad Supabase URL (the client cannot be made) is a JSON error, not a crash', async () => {
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { deps } = setup();
+
+    const response = await publishSite(request('POST', site()), {
+      ...deps,
+      createSupabase: (() => {
+        throw new Error('Invalid supabaseUrl: Must be a valid HTTP or HTTPS URL.');
+      }) as never,
+    });
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ code: 'server_error', step: 'connect_database' });
+    logs.mockRestore();
+  });
+
+  it('a missing setting answers 503 JSON with step load_settings', async () => {
+    const env: Record<string, string> = { ...ENV };
+    delete env.SUPABASE_SECRET_KEY;
+
+    for (const call of [
+      () => publishSite(request('POST', site()), setup({ env }).deps),
+      () => listSites(request('GET'), setup({ env }).deps),
+      () => unpublishSite(request('DELETE', { slug: 'abcd1234' }), setup({ env }).deps),
+    ]) {
+      const response = await call();
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ code: 'publish_unavailable', step: 'load_settings' });
+    }
+  });
+});

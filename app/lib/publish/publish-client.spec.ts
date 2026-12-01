@@ -276,6 +276,18 @@ describe('a short safe error code (Task 10E-fix)', () => {
     const failure = await listMySites(server.fetchFn).catch((error) => error);
     expect(friendlyPublishError(failure).code).toBe('Error: deploy_failed (502)');
 
+    // a failure inside the route names its step
+    const failed = fakeFetch(() => ({
+      status: 500,
+      json: { error: 'server_error', code: 'server_error', step: 'read_plan', message: 'x' },
+    }));
+
+    const stepFailure = await listMySites(failed.fetchFn).catch((error) => error);
+    expect(friendlyPublishError(stepFailure)).toMatchObject({
+      title: 'Something went wrong',
+      code: 'Error: server_error (500) · step: read_plan',
+    });
+
     // the live bug: an HTML router error page instead of the route's JSON
     const html = (async () =>
       new Response('<html>Unexpected Server Error secret-looking-text</html>', {

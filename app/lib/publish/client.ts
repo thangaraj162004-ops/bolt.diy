@@ -132,12 +132,15 @@ export interface FriendlyError {
   code?: string;
 }
 
-/** "Error: deploy_failed (502)": the error's code and HTTP status only. */
+/** "Error: server_error (500) · step: read_plan": the code, the HTTP status and the step only. */
 export function errorCodeLabel(error: unknown): string {
   const code = error instanceof PublishError && SAFE_CODE.test(error.code) ? error.code : 'unknown';
   const status = error instanceof PublishError ? error.details.httpStatus : undefined;
+  const step = error instanceof PublishError ? error.details.step : undefined;
 
-  return `Error: ${code}${typeof status === 'number' ? ` (${status})` : ''}`;
+  return `Error: ${code}${typeof status === 'number' ? ` (${status})` : ''}${
+    typeof step === 'string' && SAFE_CODE.test(step) ? ` · step: ${step}` : ''
+  }`;
 }
 
 /** A plain-language error for the dialog. `siteBytes` and `fileCount` are what the browser tried to send. */
