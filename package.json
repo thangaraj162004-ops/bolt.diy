@@ -39,6 +39,7 @@
     "dockerbuild:prod": "docker build -t ca-ai:production -t ca-ai:latest --target ca-ai-production .",
     "dockerbuild": "docker build -t ca-ai:development -t ca-ai:latest --target development .",
     "typecheck": "tsc",
+    "check:legal": "node scripts/check-legal.mjs",
     "update:ripgrep-wasm": "node scripts/update-ripgrep-wasm.mjs",
     "typegen": "wrangler types",
     "preview": "pnpm run build && pnpm run start",

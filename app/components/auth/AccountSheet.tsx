@@ -1,5 +1,6 @@
 import * as RadixDialog from '@radix-ui/react-dialog';
 import type { ReactNode } from 'react';
+import { LEGAL_LINKS } from '~/components/legal/LegalPage';
 import { UserAvatar } from '~/components/ui/UserAvatar';
 import { useBackToClose } from '~/lib/hooks/useBackToClose';
 
@@ -133,6 +134,21 @@ export function AccountSheet({
               Sign out
             </ActionRow>
           )}
+          <nav
+            aria-label="Legal"
+            className="mt-1 border-t border-ca-elements-borderColor pt-1"
+            data-testid="account-legal-links"
+          >
+            <ul className="flex flex-wrap gap-x-4 px-3 text-sm text-ca-elements-textSecondary">
+              {LEGAL_LINKS.slice(0, 4).map((link) => (
+                <li key={link.href}>
+                  <a href={link.href} className="inline-flex min-h-11 items-center underline">
+                    {link.label}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </nav>
         </RadixDialog.Content>
       </RadixDialog.Portal>
     </RadixDialog.Root>

@@ -136,6 +136,18 @@ export function AuthDialog({ client, open, onClose, initialMode = 'login', hint 
             {busy ? 'Please wait…' : isSignup ? 'Sign up' : 'Log in'}
           </button>
 
+          <p className="text-center text-xs text-ca-elements-textTertiary" data-testid="auth-legal">
+            By continuing you agree to the{' '}
+            <a href="/terms" target="_blank" rel="noopener noreferrer" className="underline">
+              Terms
+            </a>{' '}
+            and the{' '}
+            <a href="/privacy" target="_blank" rel="noopener noreferrer" className="underline">
+              Privacy Policy
+            </a>
+            .
+          </p>
+
           <p className="text-center text-sm text-ca-elements-textSecondary">
             {isSignup ? 'Already have an account?' : 'New here?'}{' '}
             <button type="button" className="text-purple-500 underline" onClick={switchMode}>

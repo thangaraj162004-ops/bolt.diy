@@ -1,26 +1,35 @@
-/** Small footer links (open source notices, terms for published sites, report abuse), shown on the start page. */
+import { LEGAL_LINKS } from '~/components/legal/LegalPage';
+
+/**
+ * The start page footer: open source notices and the legal pages (terms,
+ * privacy, refunds, contact, terms for published sites, report abuse).
+ * Wraps on phones; each link is at least 44 px high.
+ */
 export function OpenSourceFooterLink() {
   return (
-    <p className="pb-4 text-center text-xs text-ca-elements-textTertiary">
-      <a
-        href="/open-source"
-        data-testid="open-source-footer-link"
-        className="underline hover:text-ca-elements-textPrimary"
-      >
-        Open source notices
-      </a>
-      {' · '}
-      <a
-        href="/terms-sites"
-        data-testid="terms-sites-footer-link"
-        className="underline hover:text-ca-elements-textPrimary"
-      >
-        Terms for published sites
-      </a>
-      {' · '}
-      <a href="/report" data-testid="report-abuse-footer-link" className="underline hover:text-ca-elements-textPrimary">
-        Report abuse
-      </a>
-    </p>
+    <nav aria-label="Legal" className="pb-4 text-xs text-ca-elements-textTertiary">
+      <ul className="flex flex-wrap justify-center gap-x-3 px-4">
+        <li>
+          <a
+            href="/open-source"
+            data-testid="open-source-footer-link"
+            className="inline-flex min-h-11 items-center underline hover:text-ca-elements-textPrimary"
+          >
+            Open source notices
+          </a>
+        </li>
+        {LEGAL_LINKS.map((link) => (
+          <li key={link.href}>
+            <a
+              href={link.href}
+              data-testid={`legal-footer-link${link.href.replace(/\//g, '-')}`}
+              className="inline-flex min-h-11 items-center underline hover:text-ca-elements-textPrimary"
+            >
+              {link.label}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </nav>
   );
 }
