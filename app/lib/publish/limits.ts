@@ -103,3 +103,19 @@ export function sanitizeTitle(title: unknown): string {
 
   return clean || DEFAULT_TITLE;
 }
+
+/** After a plan ends, its published sites stay live this many days, then they are unpublished (Task 10G). */
+export const PLAN_GRACE_DAYS = 14;
+
+/** The most sites one cleanup run unpublishes; the rest wait for the next run. */
+export const CLEANUP_BATCH = 20;
+
+/** `removed_reason` of a site unpublished because its owner's plan ended. */
+export const REMOVED_PLAN_ENDED = 'plan_ended';
+
+/** The day a site of a plan that ended at `planUntil` goes offline (planUntil + 14 days), or undefined. */
+export function offlineDate(planUntil: string | null | undefined): Date | undefined {
+  const until = planUntil ? Date.parse(planUntil) : NaN;
+
+  return Number.isNaN(until) ? undefined : new Date(until + PLAN_GRACE_DAYS * 24 * 60 * 60 * 1000);
+}

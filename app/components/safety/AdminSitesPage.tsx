@@ -40,14 +40,14 @@ const button =
 const quiet = `${button} border border-ca-elements-borderColor bg-transparent text-ca-elements-textPrimary hover:bg-ca-elements-item-backgroundActive`;
 const danger = `${button} bg-red-600 text-white hover:bg-red-700`;
 
-async function call(fetchFn: typeof fetch, init?: RequestInit) {
+async function call(fetchFn: typeof fetch, init?: RequestInit, path = '/api/admin/sites') {
   const token = await getAccessToken();
 
   if (!token) {
     return { status: 401, json: { message: 'Please sign in first.' } as Record<string, unknown> };
   }
 
-  const response = await fetchFn('/api/admin/sites', {
+  const response = await fetchFn(path, {
     ...init,
     headers: { Authorization: `Bearer ${token}`, ...(init?.body ? { 'Content-Type': 'application/json' } : {}) },
   });
@@ -103,6 +103,28 @@ export function AdminSitesPage({ fetchFn = fetch }: { fetchFn?: typeof fetch }) 
     }
   };
 
+  const runCleanupNow = async () => {
+    setBusy(true);
+    setNotice(undefined);
+
+    try {
+      const { status, json } = await call(fetchFn, { method: 'POST', body: '{}' }, '/api/admin/cleanup');
+      const removed = Array.isArray(json.removed) ? json.removed.length : 0;
+      const failed = Array.isArray(json.failed) ? json.failed.length : 0;
+
+      setNotice(
+        status === 200 && json.ok === true
+          ? `Cleanup done: ${removed} removed, ${failed} failed, ${Number(json.waiting ?? 0)} waiting for the next run.`
+          : `Cleanup did not run. (Error: ${String(json.code ?? json.reason ?? 'unknown')} (${status}))`,
+      );
+      await load();
+    } catch {
+      setNotice('Could not reach the server.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const liveSlugs = new Set(data?.sites.filter((site) => site.status === 'live').map((site) => site.slug));
   const blocked = new Set(data?.blockedUserIds);
 
@@ -144,6 +166,19 @@ export function AdminSitesPage({ fetchFn = fetch }: { fetchFn?: typeof fetch }) 
                 {notice}
               </p>
             )}
+
+            <button
+              type="button"
+              data-testid="admin-cleanup"
+              disabled={busy}
+              onClick={() => void runCleanupNow()}
+              className={`${quiet} mt-4 w-full`}
+            >
+              Run cleanup now
+            </button>
+            <p className="mt-1 text-xs text-ca-elements-textSecondary">
+              Unpublishes sites whose plan ended more than 14 days ago (at most 20 per run). It also runs once a day.
+            </p>
 
             <h2 className="mt-6 text-lg font-semibold">Open reports ({data.reports.length})</h2>
             {data.reports.length === 0 && (

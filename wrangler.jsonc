@@ -14,5 +14,10 @@
     "mode": "targeted",
     "region": "gcp:asia-south1"
   },
-  "upload_source_maps": true
+  "upload_source_maps": true,
+
+  // once a day at 03:23 UTC: unpublish sites whose plan ended more than 14 days ago (Task 10G)
+  "triggers": {
+    "crons": ["23 3 * * *"]
+  }
 }

@@ -18,12 +18,23 @@ export interface PublishedSite {
   createdAt: string;
   updatedAt: string;
   removedAt: string | null;
+
+  /** Why it was removed: 'owner', 'admin' or 'plan_ended'. */
+  removedReason?: string | null;
 }
 
 export interface SitesList {
   sites: PublishedSite[];
   used: number;
   limit: number;
+
+  /** The plan ended: live sites go offline on `offlineOn` (14 days after the end). */
+  planEnded?: { endedAt: string; offlineOn: string } | null;
+}
+
+/** "14 December 2026", in the user's language. */
+export function formatDay(iso: string): string {
+  return new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
 }
 
 export interface UploadFile {

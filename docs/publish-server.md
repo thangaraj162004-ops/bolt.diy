@@ -252,3 +252,41 @@ Cloudflare dashboard > **Workers & Pages** > **codeapp-ai** > **Settings** >
 `ADMIN_EMAILS`, and for the value the email you sign in to CodeApp AI with.
 Use commas to add more than one. Then **Deploy**. Without it, nobody is an
 admin.
+
+## When a plan ends (Task 10G)
+
+- A plan is active while `profiles.plan_until` is in the future, as payments
+  set it. Nothing new decides this.
+- When a plan has ended, its published sites stay live for **14 days**
+  (`PLAN_GRACE_DAYS` in `app/lib/publish/limits.ts`). My sites shows "Your plan
+  ended. This site goes offline on <date>." with a **Buy credits** button.
+- After that, the cleanup unpublishes them. It uses the same Cloudflare delete
+  as Unpublish, marks the site removed with the reason `plan_ended` (My sites
+  shows "Offline: plan ended"), and logs each one in `publish_events`
+  (`cleanup_plan_ended`). The project and its files stay saved.
+- If the plan comes back, publishing the same project again brings back the
+  same link: the removed row keeps the slug, so nobody else can take it.
+- The cleanup runs **once a day at 03:23 UTC** (the cron trigger in
+  `wrangler.jsonc`, handled by `scheduled` in `workers/app.ts`). Admins can also
+  tap **Run cleanup now** on `/admin/sites` (`POST /api/admin/cleanup`).
+  - Each run removes at most 20 sites; the rest wait for the next run.
+  - One failure does not stop the others; a failed site stays live and is tried
+    again next run.
+  - Sites whose owner has no plan end date are never removed.
+- Deleted accounts: the app has no "delete my account" feature. An account
+  deleted in the Supabase dashboard also deletes its `published_sites` rows,
+  but its Workers stay live. Unpublish its sites first, on `/admin/sites`.
+
+### Run migration 0009 in Supabase (needed once)
+
+1. supabase.com > project **"CodeApp AI"** > ☰ > **SQL Editor** > **New query**.
+2. Paste all of `supabase/migrations/0009_plan_cleanup.sql` (open it on GitHub,
+   tap **Raw**, select all and copy), then tap **Run**. You should see
+   "Success. No rows returned". It is safe to run again.
+3. Check: **New query**, paste this, and tap **Run**:
+
+   ```sql
+   select pg_get_constraintdef(oid) from pg_constraint where conname = 'publish_events_action_check';
+   ```
+
+   The answer should include `cleanup_plan_ended`.

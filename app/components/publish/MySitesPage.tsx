@@ -7,6 +7,7 @@ import { ConfirmationDialog } from '~/components/ui/Dialog';
 import { useBackToClose } from '~/lib/hooks/useBackToClose';
 import {
   forgetSite,
+  formatDay,
   formatSize,
   friendlyPublishError,
   listMySites,
@@ -126,7 +127,7 @@ export function MySitesPage({ open, onClose, onSignIn, onBuy, fetchFn, now }: My
         <h2 className="min-w-0 flex-1 truncate text-base font-semibold">My sites</h2>
         {list && (
           <span className="pr-3 text-sm text-ca-elements-textSecondary" data-testid="my-sites-usage">
-            {list.used} of {list.limit} used
+            {list.limit > 0 ? `${list.used} of ${list.limit} used` : `${list.used} live`}
           </span>
         )}
       </div>
@@ -189,7 +190,13 @@ export function MySitesPage({ open, onClose, onSignIn, onBuy, fetchFn, now }: My
                             : 'bg-ca-elements-background-depth-3 text-ca-elements-textSecondary',
                         )}
                       >
-                        {busySlug === site.slug ? 'Removing...' : site.status === 'live' ? 'Live' : 'Removed'}
+                        {busySlug === site.slug
+                          ? 'Removing...'
+                          : site.status === 'live'
+                            ? 'Live'
+                            : site.removedReason === 'plan_ended'
+                              ? 'Offline: plan ended'
+                              : 'Removed'}
                       </span>
                     </div>
                     {site.status === 'live' ? (
@@ -215,6 +222,23 @@ export function MySitesPage({ open, onClose, onSignIn, onBuy, fetchFn, now }: My
                       {timeAgo(site.status === 'live' ? site.updatedAt : (site.removedAt ?? site.updatedAt), now)} ·{' '}
                       {formatSize(site.totalBytes)}
                     </span>
+                    {site.status === 'live' && list?.planEnded && (
+                      <div
+                        className="mt-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2"
+                        data-testid="site-plan-ended"
+                      >
+                        <p className="text-sm">
+                          Your plan ended. This site goes offline on {formatDay(list.planEnded.offlineOn)}.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={onBuy}
+                          className="mt-2 flex min-h-11 w-full items-center justify-center rounded-xl bg-accent-700 px-4 text-base font-medium text-white hover:bg-accent-800"
+                        >
+                          Buy credits
+                        </button>
+                      </div>
+                    )}
                   </div>
                   {site.status === 'live' && (
                     <button

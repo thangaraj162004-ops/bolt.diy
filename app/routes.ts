@@ -29,6 +29,7 @@ export default [
   { file: 'routes/api.publish.ts', path: '/api/publish' },
   { file: 'routes/api.report.ts', path: '/api/report' },
   { file: 'routes/api.admin.sites.ts', path: '/api/admin/sites' },
+  { file: 'routes/api.admin.cleanup.ts', path: '/api/admin/cleanup' },
   { file: 'routes/api.check-env-key.ts', path: '/api/check-env-key' },
   { file: 'routes/api.configured-providers.ts', path: '/api/configured-providers' },
   { file: 'routes/api.enhancer.ts', path: '/api/enhancer' },

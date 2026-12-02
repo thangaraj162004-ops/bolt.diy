@@ -401,3 +401,47 @@ describe('the same project is recognised again (Task 10E-fix4)', () => {
     expect(calls.find((call) => call.method === 'POST')?.body.slug).toBeUndefined();
   });
 });
+
+describe('My sites when the plan ended (Task 10G)', () => {
+  it('a live site says when it goes offline, with Buy credits; a removed one says "Offline: plan ended"', async () => {
+    const onBuy = vi.fn();
+
+    const { fetchFn } = fakeFetch({
+      GET: () => ({
+        status: 200,
+        json: {
+          ok: true,
+          used: 1,
+          limit: 0,
+          planEnded: { endedAt: '2026-12-01T00:00:00Z', offlineOn: '2026-12-15T00:00:00Z' },
+          sites: [
+            site(),
+            site({
+              slug: 'gone0001',
+              title: 'Old shop',
+              status: 'removed',
+              removedAt: '2026-11-30T00:00:00Z',
+              removedReason: 'plan_ended',
+            }),
+          ],
+        },
+      }),
+    });
+
+    render(<MySitesPage open onClose={vi.fn()} onSignIn={vi.fn()} onBuy={onBuy} fetchFn={fetchFn} />);
+
+    const notice = await screen.findByTestId('site-plan-ended');
+    expect(notice.textContent).toContain('Your plan ended. This site goes offline on');
+    expect(notice.textContent).toContain('2026');
+    expect(screen.getAllByTestId('site-plan-ended')).toHaveLength(1);
+
+    const buy = within(notice).getByText('Buy credits');
+    expect(buy.className).toContain('min-h-11');
+    fireEvent.click(buy);
+    expect(onBuy).toHaveBeenCalled();
+
+    expect(within(screen.getAllByTestId('site-card')[1]).getByTestId('site-status').textContent).toBe(
+      'Offline: plan ended',
+    );
+  });
+});

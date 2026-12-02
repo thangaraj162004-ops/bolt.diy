@@ -382,3 +382,166 @@ describe('a blocked user cannot publish (Task 10F)', () => {
     expect(await allowed.json()).toMatchObject({ code: 'deploy_failed' });
   });
 });
+
+describe('plan ended: 14 days, then the daily cleanup (Task 10G)', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const ago = (days: number) => new Date(Date.now() - days * DAY).toISOString();
+
+  /** Users with plans that ended 20 days ago (due), 10 days ago (not yet), an active plan, and no end date. */
+  function seed() {
+    const users = {
+      due: '33333333-3333-4333-8333-333333333333',
+      recent: '44444444-4444-4444-8444-444444444444',
+      active: '55555555-5555-4555-8555-555555555555',
+      noDate: '66666666-6666-4666-8666-666666666666',
+    };
+
+    db.tables.profiles.push(
+      { id: users.due, plan: 'pro', plan_until: ago(20) },
+      { id: users.recent, plan: 'pro', plan_until: ago(10) },
+      { id: users.active, plan: 'pro', plan_until: ago(-10) },
+      { id: users.noDate, plan: null, plan_until: null },
+    );
+    db.tables.published_sites.push(
+      liveSite('due00001', users.due),
+      liveSite('due00002', users.due),
+      liveSite('recent01', users.recent),
+      liveSite('active01', users.active),
+      liveSite('nodate01', users.noDate),
+    );
+
+    return users;
+  }
+
+  const cloudflareDelete = (failSlug?: string) =>
+    vi.fn(async (url: string) =>
+      failSlug && url.endsWith(`/s-${failSlug}`)
+        ? Response.json({ success: false, errors: [{ code: 10013 }] }, { status: 500 })
+        : new Response(null, { status: 200 }),
+    );
+
+  it('only admins can run it: 401 without sign-in, 403 for others', async () => {
+    seed();
+
+    expect((await send('/api/admin/cleanup', 'POST', { body: {} })).status).toBe(401);
+    expect((await send('/api/admin/cleanup', 'POST', { body: {}, token: 'user-token' })).status).toBe(403);
+    expect(db.tables.published_sites.every((site) => site.status === 'live')).toBe(true);
+  });
+
+  it('removes only sites whose plan ended more than 14 days ago, marks them "plan_ended" and logs each one', async () => {
+    const users = seed();
+    const fetchMock = cloudflareDelete();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const response = await send('/api/admin/cleanup', 'POST', { body: {}, token: 'admin-token' });
+    const json = (await response.json()) as any;
+
+    expect(response.status).toBe(200);
+    expect(json).toMatchObject({ ok: true, checked: 5, removed: ['due00001', 'due00002'], failed: [], waiting: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const status = Object.fromEntries(db.tables.published_sites.map((site) => [site.slug, site.status]));
+    expect(status).toEqual({
+      due00001: 'removed',
+      due00002: 'removed',
+      recent01: 'live',
+      active01: 'live',
+      nodate01: 'live',
+    });
+    expect(db.tables.published_sites[0]).toMatchObject({ removed_reason: 'plan_ended' });
+    expect(db.tables.publish_events).toEqual([
+      expect.objectContaining({ action: 'cleanup_plan_ended', user_id: users.due, admin_id: ADMIN.id }),
+      expect.objectContaining({ action: 'cleanup_plan_ended', user_id: users.due, admin_id: ADMIN.id }),
+    ]);
+
+    // a second run changes nothing more
+    const again = (await (await send('/api/admin/cleanup', 'POST', { body: {}, token: 'admin-token' })).json()) as any;
+    expect(again.removed).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('one Cloudflare failure does not stop the rest; the failed site stays live', async () => {
+    seed();
+    vi.stubGlobal('fetch', cloudflareDelete('due00001'));
+
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const json = (await (await send('/api/admin/cleanup', 'POST', { body: {}, token: 'admin-token' })).json()) as any;
+
+    expect(json.removed).toEqual(['due00002']);
+    expect(json.failed).toEqual([{ slug: 'due00001', step: 'cloudflare_delete', cf: '500:10013' }]);
+    expect(db.tables.published_sites.find((site) => site.slug === 'due00001')?.status).toBe('live');
+    expect(String(logs.mock.calls.at(-1)?.[0])).not.toContain('cf-token-secret');
+    logs.mockRestore();
+  });
+
+  it('stops after 20 sites per run; the rest wait for the next run', async () => {
+    const owner = '77777777-7777-4777-8777-777777777777';
+    db.tables.profiles.push({ id: owner, plan: 'ultra', plan_until: ago(30) });
+
+    for (let i = 0; i < 25; i++) {
+      db.tables.published_sites.push(liveSite(`many${String(i).padStart(4, '0')}`, owner));
+    }
+
+    vi.stubGlobal('fetch', cloudflareDelete());
+
+    const json = (await (await send('/api/admin/cleanup', 'POST', { body: {}, token: 'admin-token' })).json()) as any;
+
+    expect(json.removed).toHaveLength(20);
+    expect(json.waiting).toBe(5);
+    expect(db.tables.published_sites.filter((site) => site.status === 'live')).toHaveLength(5);
+  });
+
+  it('GET /api/publish tells a user whose plan ended when the sites go offline (14 days after the end)', async () => {
+    const until = ago(3);
+    db.tables.profiles.push({ id: USER.id, plan: 'pro', plan_until: until });
+    db.tables.published_sites.push(liveSite('mine0001', USER.id));
+
+    const json = (await (await send('/api/publish', 'GET', { token: 'user-token' })).json()) as any;
+
+    expect(json.planEnded).toEqual({
+      endedAt: until,
+      offlineOn: new Date(Date.parse(until) + 14 * DAY).toISOString(),
+    });
+
+    // an active plan: no notice
+    db.tables.profiles[0].plan_until = ago(-5);
+    expect(((await (await send('/api/publish', 'GET', { token: 'user-token' })).json()) as any).planEnded).toBeNull();
+  });
+
+  it('when the plan is back, publishing the same project brings back the same link', async () => {
+    db.tables.profiles.push({ id: USER.id, plan: 'pro', plan_until: ago(-30) });
+    db.tables.published_sites.push({
+      ...liveSite('back0001', USER.id),
+      project_id: 'chat-1',
+      status: 'removed',
+      removed_at: ago(2),
+      removed_reason: 'plan_ended',
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.includes('assets-upload-session')
+          ? Response.json({ success: true, result: { jwt: 'upload-jwt', buckets: [] } })
+          : Response.json({ success: true, result: {} }),
+      ),
+    );
+
+    const response = await send('/api/publish', 'POST', {
+      token: 'user-token',
+      body: {
+        title: 'Back again',
+        projectId: 'chat-1',
+        files: [{ path: 'index.html', contentBase64: btoa('<h1>x</h1>') }],
+      },
+    });
+
+    const json = (await response.json()) as any;
+
+    expect(response.status).toBe(200);
+    expect(json).toMatchObject({ revived: true, site: { slug: 'back0001', status: 'live', title: 'Back again' } });
+    expect(db.tables.published_sites).toHaveLength(1);
+    expect(db.tables.published_sites[0]).toMatchObject({ status: 'live', removed_at: null, removed_reason: null });
+  });
+});

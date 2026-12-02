@@ -10,6 +10,8 @@ import {
   MAX_PUBLISHES_PER_HOUR,
   MAX_SITE_BYTES,
   MAX_SITE_FILES,
+  REMOVED_PLAN_ENDED,
+  offlineDate,
   SITES_PER_PLAN,
   SLUG_PATTERN,
   fileExtension,
@@ -340,20 +342,32 @@ export async function isBlocked(admin: SupabaseClient, userId: string): Promise<
   return Boolean(data);
 }
 
-interface Profile {
+export interface Profile {
   plan: string | null;
   plan_until: string | null;
 }
 
-/** The user's active plan, or undefined when there is none (or it has ended). */
-async function activePlan(admin: SupabaseClient, userId: string, now: Date): Promise<string | undefined> {
+/** The user's plan row (profiles.plan, profiles.plan_until), as payments set it. */
+export async function readProfile(admin: SupabaseClient, userId: string): Promise<Profile | null> {
   const { data, error } = await admin.from('profiles').select('plan, plan_until').eq('id', userId).maybeSingle();
 
   if (error) {
     throw databaseError(error);
   }
 
-  const profile = data as Profile | null;
+  return data as Profile | null;
+}
+
+/** The plan from a profile row while it is active (plan_until in the future), else undefined. */
+export function planIfActive(profile: Profile | null, now: Date): string | undefined {
+  const until = profile?.plan_until ? Date.parse(profile.plan_until) : NaN;
+
+  return profile?.plan && profile.plan in SITES_PER_PLAN && until > now.getTime() ? profile.plan : undefined;
+}
+
+/** The user's active plan, or undefined when there is none (or it has ended). */
+async function activePlan(admin: SupabaseClient, userId: string, now: Date): Promise<string | undefined> {
+  const profile = await readProfile(admin, userId);
   const until = profile?.plan_until ? Date.parse(profile.plan_until) : NaN;
 
   return profile?.plan && profile.plan in SITES_PER_PLAN && until > now.getTime() ? profile.plan : undefined;
@@ -379,10 +393,11 @@ export interface SiteRow {
   created_at: string;
   updated_at: string;
   removed_at: string | null;
+  removed_reason?: string | null;
 }
 
 export const SITE_COLUMNS =
-  'slug, title, status, file_count, total_bytes, project_id, created_at, updated_at, removed_at';
+  'slug, title, status, file_count, total_bytes, project_id, created_at, updated_at, removed_at, removed_reason';
 
 export function siteView(row: SiteRow, subdomain: string) {
   return {
@@ -396,6 +411,7 @@ export function siteView(row: SiteRow, subdomain: string) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     removedAt: row.removed_at,
+    removedReason: row.removed_reason ?? null,
   };
 }
 
@@ -702,7 +718,33 @@ async function publishSteps(request: Request, deps: PublishDeps, at: StepTracker
 
     at.step = 'pick_slug';
 
-    let slug: string | undefined;
+    /*
+     * A site of this project that was unpublished because the plan ended keeps
+     * its slug (its row stays, so nobody else can take it): publishing again
+     * brings back the same link (Task 10G).
+     */
+    let revived: SiteRow | undefined;
+
+    if (body.projectId) {
+      const { data: previous, error: previousError } = await admin
+        .from('published_sites')
+        .select(SITE_COLUMNS)
+        .eq('user_id', user.id)
+        .eq('project_id', body.projectId)
+        .eq('status', 'removed')
+        .eq('removed_reason', REMOVED_PLAN_ENDED)
+        .order('removed_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (previousError) {
+        throw databaseError(previousError);
+      }
+
+      revived = (previous as SiteRow | null) ?? undefined;
+    }
+
+    let slug: string | undefined = revived?.slug;
 
     for (let attempt = 0; attempt < SLUG_ATTEMPTS && !slug; attempt++) {
       const candidate = (deps.randomSlug ?? randomSlug)();
@@ -747,28 +789,39 @@ async function publishSteps(request: Request, deps: PublishDeps, at: StepTracker
 
     at.step = 'save_site';
 
-    const { data: row, error: insertError } = await admin
-      .from('published_sites')
-      .insert({
-        user_id: user.id,
-        slug,
-        project_id: body.projectId,
-        title: body.title,
-        status: 'live',
-        file_count: body.files.length,
-        total_bytes: body.files.reduce((sum, file) => sum + file.bytes, 0),
-        created_at: now.toISOString(),
-        updated_at: now.toISOString(),
-      })
-      .select(SITE_COLUMNS)
-      .single();
+    const fields = {
+      title: body.title,
+      status: 'live',
+      file_count: body.files.length,
+      total_bytes: body.files.reduce((sum, file) => sum + file.bytes, 0),
+      updated_at: now.toISOString(),
+    };
+
+    const { data: row, error: insertError } = revived
+      ? await admin
+          .from('published_sites')
+          .update({ ...fields, removed_at: null, removed_reason: null })
+          .eq('slug', slug)
+          .eq('user_id', user.id)
+          .select(SITE_COLUMNS)
+          .single()
+      : await admin
+          .from('published_sites')
+          .insert({ ...fields, user_id: user.id, slug, project_id: body.projectId, created_at: now.toISOString() })
+          .select(SITE_COLUMNS)
+          .single();
 
     if (insertError || !row) {
       await cleanUp();
       throw databaseError(insertError ?? { message: 'no row returned' });
     }
 
-    return Response.json({ ok: true, updated: false, site: siteView(row as SiteRow, config.subdomain) });
+    return Response.json({
+      ok: true,
+      updated: false,
+      ...(revived ? { revived: true } : {}),
+      site: siteView(row as SiteRow, config.subdomain),
+    });
   }
 }
 
@@ -898,14 +951,20 @@ async function listSteps(request: Request, deps: PublishDeps, at: StepTracker): 
 
     at.step = 'read_plan';
 
-    const plan = await activePlan(admin, user.id, deps.now?.() ?? new Date());
+    const now = deps.now?.() ?? new Date();
+    const profile = await readProfile(admin, user.id);
+    const plan = planIfActive(profile, now);
     const sites = ((data ?? []) as SiteRow[]).map((row) => siteView(row, config.subdomain));
+
+    // a plan that ended: live sites go offline 14 days after its end (Task 10G)
+    const offline = !plan ? offlineDate(profile?.plan_until) : undefined;
 
     return Response.json({
       ok: true,
       sites,
       used: sites.filter((site) => site.status === 'live').length,
       limit: plan ? (SITES_PER_PLAN[plan] ?? 0) : 0,
+      planEnded: offline ? { endedAt: profile!.plan_until, offlineOn: offline.toISOString() } : null,
     });
   }
 }

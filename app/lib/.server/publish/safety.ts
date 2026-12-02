@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { runCleanup } from './cleanup';
 import { deleteSiteWorker } from './cloudflare';
 import {
   SITE_COLUMNS,
@@ -205,7 +206,7 @@ export function adminEmails(env: unknown): string[] {
 }
 
 /** The signed-in admin, or the error answer (401 not signed in, 403 not an admin). */
-async function requireAdmin(
+export async function requireAdmin(
   request: Request,
   deps: SafetyDeps,
   at: StepTracker,
@@ -405,5 +406,24 @@ export function adminAction(request: Request, deps: SafetyDeps): Promise<Respons
     }
 
     return safetyError('bad_request');
+  });
+}
+
+/* ---------------------------------------------------------------- POST /api/admin/cleanup */
+
+/** Admins: "Run cleanup now" (the same cleanup as the daily cron, Task 10G). */
+export function adminCleanup(request: Request, deps: SafetyDeps): Promise<Response> {
+  return withSteps('admin', async (at) => {
+    const auth = await requireAdmin(request, deps, at);
+
+    if (!auth.ok) {
+      return auth.response;
+    }
+
+    at.step = 'admin_action';
+
+    const result = await runCleanup({ ...deps, adminId: auth.adminId, trigger: 'admin' });
+
+    return Response.json(result);
   });
 }
