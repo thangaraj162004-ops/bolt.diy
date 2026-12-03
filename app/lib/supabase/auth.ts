@@ -87,9 +87,21 @@ interface ErrorLike {
 }
 
 /** Turns a Supabase Auth error into a short, plain-English message. */
+/** Shown when the sign-up guard refuses a disposable email address. */
+export const EMAIL_NOT_ALLOWED = 'This email address is not allowed. Please use a different email.';
+
 export function friendlyAuthError(error: unknown): string {
   const { code, status, name, message } = (typeof error === 'object' && error ? error : {}) as ErrorLike;
   const text = typeof message === 'string' ? message.toLowerCase() : '';
+
+  // the sign-up guard (Before User Created hook, supabase/migrations/0010_signup_guard.sql)
+  if (text.includes('this email address is not allowed')) {
+    return EMAIL_NOT_ALLOWED;
+  }
+
+  if (text.includes('already uses this gmail address')) {
+    return 'An account already uses this Gmail address (dots and +tags count as the same address). Log in instead.';
+  }
 
   if (code === 'invalid_credentials' || text.includes('invalid login credentials')) {
     return 'Wrong email or password.';

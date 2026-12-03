@@ -30,6 +30,21 @@ describe('friendlyAuthError', () => {
       { name: 'AuthRetryableFetchError', status: 0 },
       'Could not reach the server. Check your connection and try again.',
     ],
+
+    // Task 13C: the sign-up guard's answers (the hook's message arrives as the error message)
+    [
+      { status: 400, message: 'This email address is not allowed. Please use a different email.' },
+      'This email address is not allowed. Please use a different email.',
+    ],
+    [
+      {
+        status: 422,
+        code: 'unexpected_failure',
+        message:
+          'An account already uses this Gmail address (dots and +tags count as the same address). Log in instead.',
+      },
+      'An account already uses this Gmail address (dots and +tags count as the same address). Log in instead.',
+    ],
     [new Error('boom'), 'Something went wrong. Please try again.'],
     [undefined, 'Something went wrong. Please try again.'],
   ])('%j -> %s', (error, message) => {
