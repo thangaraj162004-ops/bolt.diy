@@ -273,9 +273,14 @@ grant execute on function public.normalized_email(text) to supabase_auth_admin, 
 
 -- ---------------------------------------------------------------- the hook
 
--- Input: the hook event (jsonb) with the new user's email at event->'user'->>'email'.
+-- Input: the hook event (jsonb): {"metadata": {...}, "user": {"id", "email", "app_metadata",
+-- "user_metadata", "identities", "is_anonymous", ...}}. The new user is not in auth.users yet.
 -- Output: '{}' to allow the sign-up, or
---   {"error": {"http_code": 400, "message": "..."}} to refuse it with that message.
+--   {"error": {"message": "...", "http_code": 400}} (a 4xx code) to refuse it with that message.
+--
+-- It must never raise: an error in this function could block EVERY sign-up. So
+-- anything unexpected (no email: phone-only, anonymous or some social sign-ins;
+-- odd input; a missing table or permission) allows the sign-up ('{}').
 create or replace function public.hook_before_user_created(event jsonb)
 returns jsonb
 language plpgsql
@@ -283,43 +288,52 @@ set search_path = ''
 as $$
 declare
   -- named so they never clash with table columns (email, domain)
-  new_email text := lower(trim(coalesce(event -> 'user' ->> 'email', event ->> 'email', '')));
-  new_domain text := split_part(new_email, '@', 2);
+  new_email text;
+  new_domain text;
 begin
-  if new_email = '' or new_domain = '' then
+  begin
+    new_email := lower(trim(coalesce(event -> 'user' ->> 'email', '')));
+    new_domain := split_part(new_email, '@', 2);
+
+    if new_email = '' or new_domain = '' then
+      return '{}'::jsonb;
+    end if;
+
+    -- the domain itself, or any domain it is a subdomain of (mail.mailinator.com -> mailinator.com)
+    if exists (
+      select 1
+        from public.disposable_email_domains d
+       where new_domain = d.domain or new_domain like '%.' || d.domain
+    ) then
+      return jsonb_build_object(
+        'error', jsonb_build_object(
+          'message', 'This email address is not allowed. Please use a different email.',
+          'http_code', 400
+        )
+      );
+    end if;
+
+    -- one account per Gmail inbox: dots, "+tags" and googlemail.com do not make a new address
+    -- (auth.users belongs to supabase_auth_admin, which runs this hook, so it can read it)
+    if new_domain in ('gmail.com', 'googlemail.com') and exists (
+      select 1
+        from auth.users u
+       where split_part(lower(u.email), '@', 2) in ('gmail.com', 'googlemail.com')
+         and public.normalized_email(u.email) = public.normalized_email(new_email)
+    ) then
+      return jsonb_build_object(
+        'error', jsonb_build_object(
+          'message', 'An account already uses this Gmail address (dots and +tags count as the same address). Log in instead.',
+          'http_code', 400
+        )
+      );
+    end if;
+
     return '{}'::jsonb;
-  end if;
-
-  -- the domain itself, or any domain it is a subdomain of (mail.mailinator.com -> mailinator.com)
-  if exists (
-    select 1
-      from public.disposable_email_domains d
-     where new_domain = d.domain or new_domain like '%.' || d.domain
-  ) then
-    return jsonb_build_object(
-      'error', jsonb_build_object(
-        'http_code', 400,
-        'message', 'This email address is not allowed. Please use a different email.'
-      )
-    );
-  end if;
-
-  -- one account per Gmail inbox: dots, "+tags" and googlemail.com do not make a new address
-  if new_domain in ('gmail.com', 'googlemail.com') and exists (
-    select 1
-      from auth.users u
-     where split_part(lower(u.email), '@', 2) in ('gmail.com', 'googlemail.com')
-       and public.normalized_email(u.email) = public.normalized_email(new_email)
-  ) then
-    return jsonb_build_object(
-      'error', jsonb_build_object(
-        'http_code', 400,
-        'message', 'An account already uses this Gmail address (dots and +tags count as the same address). Log in instead.'
-      )
-    );
-  end if;
-
-  return '{}'::jsonb;
+  exception when others then
+    -- never block sign-ups because of a problem in this check
+    return '{}'::jsonb;
+  end;
 end;
 $$;
 

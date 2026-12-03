@@ -16,12 +16,23 @@ is refused when:
 The sign-in dialog shows these messages as they are. Nothing is blocked until
 you switch the hook on (step 2).
 
-> **Not checked against the Supabase docs:** this session could not open
-> supabase.com. The hook's input (`event -> 'user' ->> 'email'`), its answer
-> (`{}` to allow, `{"error": {"http_code": 400, "message": "..."}}` to refuse),
-> the grants, and whether the hook is on the Free plan all come from memory.
-> If **Before User Created** is not offered in step 2, your plan does not have
-> it: stop there and tell me.
+> **Checked against the official Supabase page (Task 13C-check):**
+> - The input is `event` (jsonb) with `metadata` and `user`. The email is at
+>   `event -> 'user' ->> 'email'`, and the user is not in `auth.users` yet.
+> - Allow: `{}`. Refuse: `{"error": {"message": "...", "http_code": 400}}`,
+>   where a 4xx code is needed to block.
+> - The function is `(event jsonb) returns jsonb`, plpgsql. Execute is
+>   granted to `supabase_auth_admin` and revoked from `authenticated`, `anon`
+>   and `public`. The domain table gets the same grants and revokes.
+>
+> **Safety:** the function never raises. A sign-up with no email (phone-only,
+> anonymous or some social sign-ins), odd input, or any problem inside it
+> (for example a missing table or permission) is **allowed**, so a fault can
+> never block all sign-ups. This was tested on a local Postgres 16.
+>
+> **Not known:** the Supabase page does not say whether this hook is on the
+> Free plan. If **Before User Created** is not offered in step 2, your plan
+> does not have it: stop there and tell me.
 
 ## 1. Run migration 0010 in Supabase (once)
 
