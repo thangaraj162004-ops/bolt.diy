@@ -64,6 +64,7 @@ const DOM_TESTS = [
   'app/lib/hooks/useMessageParser.spec.ts',
   'app/lib/persistence/useChatHistory.spec.tsx',
   'app/components/publish/Publish.spec.tsx',
+  'app/components/auth/AuthDialog.spec.tsx',
   'app/lib/publish/publish-client.spec.ts',
 
   // Browser storage / globals

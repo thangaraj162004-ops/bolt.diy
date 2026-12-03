@@ -6,7 +6,7 @@ start page footer (with `/terms-sites` and Report abuse), the phone account
 sheet and the sign-in dialog. They are **drafts**: review them with a lawyer
 before launch.
 
-> **WARNING: replace the placeholders before going live.**
+> **WARNING: replace the postal address before going live** (business name, email and date are filled in, Task 13B).
 > All business details are in **one file**, `app/lib/legal/config.ts`:
 > `YOUR_BUSINESS_NAME`, `YOUR_SUPPORT_EMAIL`, `YOUR_POSTAL_ADDRESS` and
 > `YOUR_EFFECTIVE_DATE`. While any of them is left, `npm run check:legal`

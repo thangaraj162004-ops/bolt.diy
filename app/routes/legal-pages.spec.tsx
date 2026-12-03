@@ -129,6 +129,15 @@ describe('what the pages say (Task 13A)', () => {
     }
   });
 
+  it('Task 13B: the business name, support email and effective date are filled in; only the address is left', () => {
+    expect(LEGAL.businessName).toBe('CodeApp AI');
+    expect(LEGAL.supportEmail).toBe('codeappai@gmail.com');
+    expect(LEGAL.effectiveDate).toBe('3 December 2026');
+    expect(legalPlaceholders()).toEqual(['postalAddress']);
+    expect(html(<ContactPage />)).toContain('href="mailto:codeappai@gmail.com"');
+    expect(html(<TermsPage />)).toContain('a service run by CodeApp AI');
+  });
+
   it('the placeholder check lists what is left to fill in, and nothing when all is filled', () => {
     expect(legalPlaceholders({ businessName: 'YOUR_BUSINESS_NAME', supportEmail: 'help@example.com' })).toEqual([
       'businessName',

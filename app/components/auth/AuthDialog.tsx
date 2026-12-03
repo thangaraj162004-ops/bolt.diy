@@ -81,7 +81,7 @@ export function AuthDialog({ client, open, onClose, initialMode = 'login', hint 
           <div>
             <DialogTitle>{isSignup ? 'Create your account' : 'Log in'}</DialogTitle>
             <DialogDescription>
-              {hint ?? (isSignup ? 'New accounts start with 20 free test credits.' : 'Welcome back.')}
+              {hint ?? (isSignup ? 'Create an account to continue.' : 'Welcome back.')}
             </DialogDescription>
           </div>
 

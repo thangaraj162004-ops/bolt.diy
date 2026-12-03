@@ -7,12 +7,14 @@
  * (docs/legal-pages.md).
  */
 export const LEGAL = {
-  businessName: 'YOUR_BUSINESS_NAME',
-  supportEmail: 'YOUR_SUPPORT_EMAIL',
+  businessName: 'CodeApp AI',
+  supportEmail: 'codeappai@gmail.com',
+
+  // the owner sends the postal address later: npm run check:legal fails until it is filled in
   postalAddress: 'YOUR_POSTAL_ADDRESS',
 
   /** When these terms start to apply, for example "1 January 2027". */
-  effectiveDate: 'YOUR_EFFECTIVE_DATE',
+  effectiveDate: '3 December 2026',
 } as const;
 
 /** Unused credits can be refunded on request within this many days of purchase. */
