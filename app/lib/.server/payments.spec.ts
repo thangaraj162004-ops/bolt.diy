@@ -42,6 +42,7 @@ interface PaymentRow {
 function fakeSupabase() {
   const payments: PaymentRow[] = [];
 
+  // existing accounts with some credits left (new sign-ups start at 0 since 0011; these numbers are only test data)
   const balances = new Map<string, number>([
     ['user-A', 20],
     ['user-B', 20],

@@ -50,6 +50,7 @@ Rules for anyone (human or AI) working on this fork of bolt.diy.
   the AI, and refuses with "please log in" or "out of credits". The AI's own
   follow-up tool steps are free (`app/lib/.server/credits.ts`). The browser
   never spends credits.
+- New sign-ups start with 0 credits (no free plan): migration 0011 replaced the 20-credit "signup bonus" of 0001. Credits come only from buying a plan.
 - If the AI fails before any reply is sent, the credit is refunded once per request (`refund_credits`, migration 0004, `SUPABASE_SECRET_KEY`).
 - Follow-up tool steps are free only with the server-signed `X-CA-Follow-Up` token for that paid message (runtime secret `CREDITS_TOKEN_SECRET`; without it they are charged).
 - Signed-in users' projects are also saved in `public.projects` (migration 0005, RLS: own rows only); limits in `app/lib/projects/limits.ts`. See `docs/online-projects.md`.
